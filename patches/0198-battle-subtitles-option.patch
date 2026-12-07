@@ -1,0 +1,31 @@
+From fab201311e2fd6c70bba6bc5852ec69e9def4f88 Mon Sep 17 00:00:00 2001
+From: ObeseCatLord <6099645+ObeseCatLord@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 13:55:29 -0600
+Subject: [PATCH] Expose the Zettai battle subtitles option
+
+---
+ ps2xRuntime/include/runtime/ga2_options.h | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/ps2xRuntime/include/runtime/ga2_options.h b/ps2xRuntime/include/runtime/ga2_options.h
+index 4d177fb..fde80bd 100644
+--- a/ps2xRuntime/include/runtime/ga2_options.h
++++ b/ps2xRuntime/include/runtime/ga2_options.h
+@@ -38,6 +38,7 @@ namespace ga2_options
+         BattleMap,
+         Movies,
+         MovieSubtitles,
++        BattleSubtitles,
+         UiUpscale,
+         Buttons,
+         SharpText,
+@@ -137,6 +138,9 @@ namespace ga2_options
+             {"movie_subtitles", "Movie subtitles",
+              "Subtitles for the movies' spoken lines, from the language pack (native movies only).",
+              "GA2_MOVIE_SUBTITLES", Apply::Live, {{"1", "On"}, {"0", "Off"}}},
++            {"battle_subtitles", "Battle subtitles",
++             "Shows caption text supplied by a Zettai language pack during battle voices.",
++             "GA2_BATTLE_SUBTITLES", Apply::Live, {{"1", "On"}, {"0", "Off"}}},
+             {"ui_upscale", "Menus and HUD",
+              "How the menus, windows and battle HUD are enlarged at 2x and 4x. Sharp pixels: the original pixels, crisp. "
+              "Anime4K: smoothed like the characters and backgrounds.",

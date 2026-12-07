@@ -399,10 +399,10 @@ side (see [text.md](text.md)).
   text is in images, which are replaced through `textures/`. Other
   `common/` tables were not checked one by one.
 - **Chapter titles and eyecatches** are pictures, not strings.
-- **Battle (SLG) dialogue** is the Battle sheet above (`slg_opdemo.dat`).
-  A scan of every other file in the SLG packs (2026-10-19, Zettai and
-  Mugen 1) found no further text, only binary model/texture data; the
-  `slg/machines/*.tbl` files are model tables (see [scripts.md](scripts.md)).
+- **Battle dialogue** in the workbook comes from `slg_opdemo.dat`. In Zettai,
+  pack authors can also caption battle voices using the reserved text slots
+  in the stage voice tables. See the
+  [battle subtitle format](../LANGUAGE_PACKS.md#battle-voice-subtitles).
 
 ## Pictures with Japanese text
 

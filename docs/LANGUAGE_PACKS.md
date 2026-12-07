@@ -95,3 +95,24 @@ the movie's file name on the disc without `.pss` (for example
 `00:00:05,300 --> 00:00:09,000` time line (from the start of the movie), one
 or two lines of text, a blank line. The text is drawn with the port's font
 (Japanese included), centred at the bottom of the picture.
+
+
+### Battle voice subtitles
+
+Zettai Ryouiki no Tobira can display captions from a language pack's stage
+voice tables. **Battle subtitles** in Options or F2 controls these captions.
+The game chooses the spoken line and the port displays its caption when the
+voice starts.
+
+For each translated line, edit the matching CP932 table at
+`slg/voicetbl/slgvNNNNNN.tbl`. In a `[TBLxx_yy]` section with `NUM` voice
+records, the caption for zero-based record `i` is `#(NUM+i)`, formatted as a
+three-digit key. For example, in a section with `NUM=2`, put the caption for
+the first voice under `#002`. Keep each caption short enough for the battle
+text box. Leave slots empty for voices whose dialogue is already shown by a
+script. Use `tools/modding/ga2scripts.py build --extra <dir>` with the original
+archive paths below that directory to apply the tables in a pack.
+
+Thanks to [icey9527](https://github.com/icey9527) for documenting the native
+voice callback, subtitle slots and timing in
+[GalaxyAngel2Localization](https://github.com/icey9527/GalaxyAngel2Localization/tree/main/voice).

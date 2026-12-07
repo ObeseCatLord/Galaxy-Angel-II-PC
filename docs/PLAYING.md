@@ -194,6 +194,7 @@ game when it starts it; the same options can also be changed while playing
 | Button prompts | Automatic (follows the controller or keyboard you use), PlayStation, Xbox, Keyboard |
 | VR mode | Off / On (see below) |
 | VR battle map, VR guide, VR finger tracking, VR hand input | the VR options (see below) |
+| Battle subtitles | shows battle voice captions supplied by a Zettai language pack |
 | On-screen pad | Off (default) / clickable pad buttons beside the picture |
 | Dump textures (modding) | Saves every texture shown, for making mods (docs/MODDING.md) |
 
