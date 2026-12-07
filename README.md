@@ -82,8 +82,10 @@ guide are in [docs/PLAYING.md](docs/PLAYING.md).
   an enemy and let go to move or attack, grab the map to move it, both hands
   to zoom and turn it. The battle HUD floats around the table as separate
   holograms. Holographic hands follow your real fingers where the headset tracks
-  them (Index controllers, Steam Frame, bare hands; not yet tried on a
-  headset). A built-in VR guide teaches the controls (replay it in Settings),
+  them. Bare-hand gestures support pointing, menus and the battle table
+  through OpenXR hand tracking. See the setup for native and streamed Steam
+  Frame play with UmeFrame and for Quest 3 streaming in the
+  [hand tracking guide](docs/PLAYING.md#controller-free-hand-tracking). A built-in VR guide teaches the controls (replay it in Settings),
   and the game's own tutorial shows the VR gestures.
 - Native ARM64 build for the Steam Frame, flat or in VR
   ([docs/STEAM_FRAME.md](docs/STEAM_FRAME.md)).

@@ -48,6 +48,8 @@ Vulkan 1.3 対応の GPU が必要です。0.11.0 からポータブル構成で
 すべてのオプションはコマンドラインからも指定できます（`ga2 --help`）。詳しい説明・全オプション・VR の案内は
 [docs/PLAYING.md](docs/PLAYING.md)（英語）にあります。
 
+コントローラーなしでも、OpenXR のハンドトラッキングでメニューや戦闘テーブルを操作できます。Steam Frame（UmeFrame）と Quest 3 の設定は、[ハンドトラッキングガイド](docs/PLAYING.md#controller-free-hand-tracking)をご覧ください。
+
 ## 主な機能
 
 - 三部作すべてを一つのランチャーで。ディスクは自動で切り替わり、セーブデータは

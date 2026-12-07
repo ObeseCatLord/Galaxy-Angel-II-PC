@@ -112,3 +112,18 @@ Details for the Frame:
 - **Graphics:** the port renders through OpenGL (GLX on SteamOS's Xwayland,
   Zink on the Frame) with an sRGB swapchain. It uses its own depth
   buffers, not the runtime's depth swapchains.
+
+
+### UmeFrame hand tracking
+
+- **Native**. Start the ARM64 build with VR mode enabled and the UmeFrame
+  SteamVR driver running on the Frame.
+- **Streamed**. Install UmeFrame's host driver on the PC as part of the
+  UmeFrame setup. Use SteamVR as the PC's OpenXR runtime, then stream the
+  Windows or Linux desktop build to the Frame.
+
+Use **VR hand input > Automatic** first. If SteamVR reports the tracked
+hands as ordinary controllers, set **Prefer hands** and put the controllers
+down. Hold your hands open briefly after a switch. See
+[the gesture mappings](PLAYING.md#controller-free-hand-tracking) and
+[UmeFrame's setup instructions](https://github.com/Minty245/UmeFrame).

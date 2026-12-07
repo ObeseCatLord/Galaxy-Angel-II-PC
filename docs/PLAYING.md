@@ -193,7 +193,7 @@ game when it starts it; the same options can also be changed while playing
 | Menus and HUD | Sharp pixels (default) or Anime4K: at 2x and 4x, how the menus, windows, place names, ornaments and the battle HUD's panels are enlarged. Sharp pixels keeps the original pixels, crisp and unsmoothed; Anime4K smooths them like the characters. Characters, portraits, backgrounds and event pictures are always upscaled with Anime4K (in 2D scenes with that filter) |
 | Button prompts | Automatic (follows the controller or keyboard you use), PlayStation, Xbox, Keyboard |
 | VR mode | Off / On (see below) |
-| VR battle map, VR guide, VR finger tracking | the VR options (see below) |
+| VR battle map, VR guide, VR finger tracking, VR hand input | the VR options (see below) |
 | On-screen pad | Off (default) / clickable pad buttons beside the picture |
 | Dump textures (modding) | Saves every texture shown, for making mods (docs/MODDING.md) |
 
@@ -335,17 +335,47 @@ orange until the order is given.
 | Grip with your hand on a panel | carries the panel (see *Moving panels*) |
 | Palm toward your face | its palm menu (see *Palm menus*) |
 
-Losing tracking for a moment does not drop a drag; after a quarter of a second
-the drag is cancelled without an order. With the cheat menu open the hands
-work the menu, not the table.
+Losing bare-hand tracking or changing the active input source cancels a drag
+without issuing an order. Controller aim has a quarter-second grace period.
+While the cheat menu is open, both hands operate it.
 
-**Finger tracking** (Settings > **VR finger tracking**, on by default): where
-the headset tracks your fingers (Valve Index controllers, the Steam Frame,
-bare-hand tracking), the hands follow your real fingers; with a controller the
-pointer stays on the controller. With bare hands a pinch is the trigger, a fist
-is the grip and the hand's direction aims; buttons the guide waits for are
-skipped. *Not yet tried on a headset*: if the hands misbehave, turn it off for
-hand poses from the trigger and grip only.
+### Controller-free hand tracking
+
+Set **VR hand input** to **Automatic**. In VR, set the controllers down and
+open your hands briefly to activate gestures. You can use a controller on
+one side and a tracked hand on the other. **VR finger tracking** controls
+how the hands are drawn. The **Prefer hands** input setting is available
+when a streaming driver labels its hand skeletons as controllers.
+
+| Gesture | Left hand | Right hand |
+| --- | --- | --- |
+| Thumb and index pinch | Point and click, confirm, or drag an order | Same |
+| Thumb and middle pinch | Square | Cross (cancel) |
+| Thumb and ring pinch | L3 | R3 |
+| Thumb and little pinch | Triangle | Start on release, Select after a short hold |
+| Fist, then move your hand | Left stick and D-pad | Right stick, including its L2/R2 shortcuts |
+| One fist on the battle table | Grab and pan | Grab and pan |
+| Both fists on the battle table | Move apart or together to zoom, turn to rotate, hold still to recentre | Same |
+
+Make the fist first to set the stick's neutral point. Open your hand to let
+go. Outside the battle table the fists also act as L1/R1. Hold both fists
+for a second to recentre the theater screen. Pinch both ring fingers
+together to open the cheat menu, which includes Settings. The in-game VR
+guide and the battle table's palm menus are also available with bare hands.
+
+- **Steam Frame, native**. Enable the installed UmeFrame driver in the
+  Frame's SteamVR, then start the Linux ARM64 build in VR mode.
+- **Steam Frame, streamed**. Enable UmeFrame on the Frame and its host
+  driver in the PC's SteamVR. Stream the PC build with Steam Link.
+- **Quest 3, streamed**. Enable hand tracking in the headset settings, then
+  stream with Steam Link to a PC whose active OpenXR runtime is SteamVR.
+- **Other OpenXR sources**. Use a runtime that exposes
+  `XR_EXT_hand_tracking` joints and supports the port's OpenGL session. With
+  only the OpenXR hand interaction profile, basic pointing and pinch are
+  available where exposed by the runtime.
+
+See the [UmeFrame setup guide](https://github.com/Minty245/UmeFrame) and
+[SteamVR's hand tracking forwarding notes](https://store.steampowered.com/news/posts/?appids=250820&enddate=1724276524&feed=steam_community_announcements).
 
 `GA2_VR_TABLE=<height below the eyes>,<distance>,<width>` (metres, default
 `0.45,0.55,1.2`) places the table. *Surround* instead draws the tactical map

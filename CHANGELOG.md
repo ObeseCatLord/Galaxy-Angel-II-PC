@@ -1,7 +1,12 @@
 # Changelog
 
-## 0.12.2
+## 0.13.0
 
+- VR hand input adds controller-free pointing, PS2 buttons, virtual sticks,
+  and battle table gestures. It accepts OpenXR hand tracking from UmeFrame
+  on the Steam Frame (native and streamed) and from headset streaming
+  runtimes such as Steam Link on Quest 3. The port chooses the input source
+  independently for each hand and cancels a drag if that source is interrupted.
 - Changes made in the in-game F2 settings menu carry back to the launcher and
   persist when you close it or start another game.
 - Copying older saves and settings into a portable installation switches to the

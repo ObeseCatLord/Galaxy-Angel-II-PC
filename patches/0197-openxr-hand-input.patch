@@ -1,0 +1,1105 @@
+From f28a1018502ca441b2bbd0e121f1f8f3b37c1a3c Mon Sep 17 00:00:00 2001
+From: ObeseCatLord <6099645+ObeseCatLord@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 13:24:45 -0600
+Subject: [PATCH] Map OpenXR hand tracking to the PS2 pad and battle table
+
+---
+ ps2xRuntime/include/runtime/ga2_battletable.h |   1 +
+ ps2xRuntime/include/runtime/ga2_options.h     |   7 +-
+ ps2xRuntime/src/lib/ga2_vr.cpp                | 456 +++++++++++++-----
+ ps2xRuntime/src/lib/ga2_vr_bindings.h         |   9 +
+ ps2xRuntime/src/lib/ga2_vr_gestures.h         | 116 +++++
+ ps2xTest/src/ga2_vr_input_tests.cpp           | 101 ++++
+ 6 files changed, 570 insertions(+), 120 deletions(-)
+ create mode 100644 ps2xRuntime/src/lib/ga2_vr_gestures.h
+
+diff --git a/ps2xRuntime/include/runtime/ga2_battletable.h b/ps2xRuntime/include/runtime/ga2_battletable.h
+index a595942..867abaa 100644
+--- a/ps2xRuntime/include/runtime/ga2_battletable.h
++++ b/ps2xRuntime/include/runtime/ga2_battletable.h
+@@ -105,6 +105,7 @@ namespace ga2_battletable
+         float aim[3] = {0, 0, -1};   // the fingertip's forward direction (unit)
+         float palm[3] = {0, 0, 0};   // the palm (grabbing)
+         float trigger = 0.0f, grip = 0.0f;
++        uint32_t cancelSerial = 0; // hand input was interrupted; do not release an old drag
+     };
+ 
+     // Everything in the recentred play space (metres, OpenXR axes: x right, y up, -z forward).
+diff --git a/ps2xRuntime/include/runtime/ga2_options.h b/ps2xRuntime/include/runtime/ga2_options.h
+index 904fe6b..4d177fb 100644
+--- a/ps2xRuntime/include/runtime/ga2_options.h
++++ b/ps2xRuntime/include/runtime/ga2_options.h
+@@ -45,6 +45,7 @@ namespace ga2_options
+         VrBattleSelect,
+         VrGuide,
+         VrFingers,
++        VrHandInput,
+         OnscreenPad,
+         DumpTextures,
+         KeyCount
+@@ -156,9 +157,11 @@ namespace ga2_options
+              "GA2_VR_GUIDE", Apply::Live,
+              {{"show", "Show again"}, {"battle", "Battle part next"}, {"basics", "Basics next"}, {"done", "Seen"}}},
+             {"vr_fingers", "VR finger tracking",
+-             "The hands follow your real fingers where the headset tracks them (Index controllers, Steam Frame, bare "
+-             "hands: pinch to click, fist to grab). Off: hand poses from the trigger and grip only.",
++             "Draws the VR hands using tracked finger joints when available.",
+              "GA2_VR_FINGERS", Apply::Live, {{"on", "On"}, {"off", "Off"}}},
++            {"vr_hand_input", "VR hand input",
++             "Automatic switches between controllers and bare-hand gestures. Prefer hands uses gestures if the runtime identifies your hands as controllers.",
++             "GA2_VR_HAND_INPUT", Apply::Live, {{"auto", "Automatic"}, {"hands", "Prefer hands"}, {"controllers", "Controllers only"}}},
+             {"onscreen_pad", "On-screen pad", "Clickable pad buttons beside the picture, for mouse-only play.", "GA2_ONSCREEN_PAD",
+              Apply::Live, {{"0", "Off"}, {"1", "On"}}},
+             {"dump_textures", "Dump textures (modding)",
+diff --git a/ps2xRuntime/src/lib/ga2_vr.cpp b/ps2xRuntime/src/lib/ga2_vr.cpp
+index a677c9a..d5cecd5 100644
+--- a/ps2xRuntime/src/lib/ga2_vr.cpp
++++ b/ps2xRuntime/src/lib/ga2_vr.cpp
+@@ -2,6 +2,7 @@
+ #include "ga2_cheat_menu.h"
+ #include "ga2_vr_bindings.h"
+ #include "ga2_vr_input.h"
++#include "ga2_vr_gestures.h"
+ #include "ga2_vrguide.h"
+ #include "ga2_vr_hand.h"
+ #include "runtime/ga2_display.h"
+@@ -994,6 +995,7 @@ void main()
+             bool aimValid[2] = {false, false};
+             float trigger[2] = {0, 0}, grip[2] = {0, 0};
+             bool grabbing[2] = {false, false};
++            uint32_t cancelSerial[2] = {};
+         } g_tableView;
+         // The battle's chase (rear) and unit camera views while the table is the battle's place: the game's picture
+         // of the view shows on a screen standing in the table (mono), the table stays around it. The cockpit view puts
+@@ -1013,7 +1015,7 @@ void main()
+             return true;
+         }
+         bool g_handsStill = false;     // both palms holding still (the table's recentre gesture)
+-        bool g_handOnly[2] = {false, false}; // a tracked hand without its controller (finger tracking below)
++        bool g_handOnly[2] = {false, false}; // this side owns its input through hand tracking
+ 
+         // The UI layer on texture unit 1 for a table program ("ui", "hasUi"); unit 0 stays active.
+         void bindTableUi(GLuint program)
+@@ -2376,7 +2378,7 @@ void main()
+             gi.pointerOnScreen = g_guideFrame.pointerHit;
+             gi.trigger = std::max(g_tableView.trigger[0], g_tableView.trigger[1]) > 0.6f;
+             const ga2_vr_input::Inputs &in = g_guideFrame.in;
+-            gi.a = in.circle, gi.b = in.cross, gi.x = in.square, gi.y = in.triangle, gi.menu = in.menu;
++            gi.a = in.circle, gi.b = in.cross, gi.x = in.square, gi.y = in.triangle, gi.menu = in.menu || in.start || in.select;
+             gi.recentered = g_guideFrame.recentered;
+             gi.grabMoved = g_guideFrame.grabMoved;
+             gi.zoomChange = g_guideFrame.zoomChange;
+@@ -2729,6 +2731,11 @@ void main()
+             XrPath hands[2] = {XR_NULL_PATH, XR_NULL_PATH};
+             XrSpace aimSpace[2] = {XR_NULL_HANDLE, XR_NULL_HANDLE};
+             int activeHand = 1;
++            bool handProfile[2] = {}, handBinding[2] = {}, dataSourceRequested[2] = {};
++            bool hadGestureSample[2] = {}, triggerNeedsNeutral[2] = {};
++            bool inputFocused = false;
++            bool refreshHandBindings = true;
++            ga2_vr_gestures::Hand gestures[2];
+             ga2_vr_input::Mapper mapper;
+             PadState pad;
+             // Instance extensions that were enabled (controller profiles among them).
+@@ -2778,9 +2785,11 @@ void main()
+             XR_FN(xrSyncActions);
+             XR_FN(xrGetActionStateBoolean);
+             XR_FN(xrGetActionStateFloat);
++            XR_FN(xrGetActionStatePose);
+             XR_FN(xrGetActionStateVector2f);
+             XR_FN(xrCreateActionSpace);
+             XR_FN(xrGetCurrentInteractionProfile);
++            XR_FN(xrEnumerateBoundSourcesForAction);
+             XR_FN(xrPathToString);
+             XR_FN(xrApplyHapticFeedback);
+             XR_FN(xrGetSystemProperties);
+@@ -2877,8 +2886,9 @@ void main()
+         // pinch is the trigger, a fist the grip, and the index finger aims.
+         struct TrackedHand
+         {
+-            bool valid = false;
+-            M4 joint[XR_HAND_JOINT_COUNT_EXT];
++            bool valid = false, inputValid = false, aimValid = false;
++            ga2_vr_gestures::Source source = ga2_vr_gestures::Source::Unknown;
++            M4 aim, joint[XR_HAND_JOINT_COUNT_EXT];
+             float radius[XR_HAND_JOINT_COUNT_EXT] = {};
+         };
+         TrackedHand g_tracked[2];
+@@ -2901,82 +2911,136 @@ void main()
+                 std::fprintf(stderr, "[vr] finger tracking: not supported by this system\n");
+                 return;
+             }
++            XrHandTrackingDataSourceEXT sources[] = {
++                XR_HAND_TRACKING_DATA_SOURCE_UNOBSTRUCTED_EXT, XR_HAND_TRACKING_DATA_SOURCE_CONTROLLER_EXT};
++            XrHandTrackingDataSourceInfoEXT sourceInfo{XR_TYPE_HAND_TRACKING_DATA_SOURCE_INFO_EXT};
++            sourceInfo.requestedDataSourceCount = 2;
++            sourceInfo.requestedDataSources = sources;
+             for (int h = 0; h < 2; ++h)
+             {
+                 XrHandTrackerCreateInfoEXT info{XR_TYPE_HAND_TRACKER_CREATE_INFO_EXT};
+                 info.hand = h == 0 ? XR_HAND_LEFT_EXT : XR_HAND_RIGHT_EXT;
+                 info.handJointSet = XR_HAND_JOINT_SET_DEFAULT_EXT;
+-                if (!XR_SUCCEEDED(xr.xrCreateHandTrackerEXT(g_xr.session, &info, &g_xr.handTracker[h])))
+-                    g_xr.handTracker[h] = XR_NULL_HANDLE;
++                if (extensionEnabled(XR_EXT_HAND_TRACKING_DATA_SOURCE_EXTENSION_NAME))
++                    info.next = &sourceInfo;
++                XrResult result = xr.xrCreateHandTrackerEXT(g_xr.session, &info, &g_xr.handTracker[h]);
++                if (!XR_SUCCEEDED(result) && info.next)
++                {
++                    info.next = nullptr;
++                    result = xr.xrCreateHandTrackerEXT(g_xr.session, &info, &g_xr.handTracker[h]);
++                }
++                if (!XR_SUCCEEDED(result)) g_xr.handTracker[h] = XR_NULL_HANDLE;
++                g_xr.dataSourceRequested[h] = XR_SUCCEEDED(result) && info.next != nullptr;
+             }
+             std::fprintf(stderr, "[vr] finger tracking: on (%s%s)\n", g_xr.handTracker[0] ? "left" : "",
+                          g_xr.handTracker[1] ? " right" : "");
+         }
+ 
+-        void locateHands(XrTime time, const M4 &world)
++        constexpr int kFingertips[] = {XR_HAND_JOINT_INDEX_TIP_EXT, XR_HAND_JOINT_MIDDLE_TIP_EXT,
++                                        XR_HAND_JOINT_RING_TIP_EXT, XR_HAND_JOINT_LITTLE_TIP_EXT};
++
++        M4 handPose(const XrPosef &p, const M4 &world)
++        {
++            return mul(world, pose(Q{p.orientation.x, p.orientation.y, p.orientation.z, p.orientation.w},
++                                   V3{p.position.x, p.position.y, p.position.z}));
++        }
++
++        void locateHands(XrTime time, const M4 &world, ga2_vr_gestures::Mode mode)
+         {
+             g_fingerTracking = std::strcmp(ga2_settings::value(ga2_options::VrFingers), "off") != 0;
+-            if (!g_fingerTracking)
+-            {
+-                g_tracked[0].valid = g_tracked[1].valid = false;
+-                return;
+-            }
+-            static const bool motionRange = extensionEnabled("XR_EXT_hand_joints_motion_range");
++            const bool motionRange = extensionEnabled(XR_EXT_HAND_JOINTS_MOTION_RANGE_EXTENSION_NAME);
++            const bool nativeAim = extensionEnabled(XR_FB_HAND_TRACKING_AIM_EXTENSION_NAME);
+             for (int h = 0; h < 2; ++h)
+             {
+                 TrackedHand &t = g_tracked[h];
+-                t.valid = false;
+-                if (!g_xr.handTracker[h] || !xr.xrLocateHandJointsEXT)
++                t.valid = t.inputValid = t.aimValid = false;
++                t.source = ga2_vr_gestures::Source::Unknown;
++                if ((!g_fingerTracking && mode == ga2_vr_gestures::Mode::Controllers) || !g_xr.handTracker[h])
+                     continue;
+-                XrHandJointLocationEXT joints[XR_HAND_JOINT_COUNT_EXT];
++                XrHandJointLocationEXT joints[XR_HAND_JOINT_COUNT_EXT]{};
+                 XrHandJointLocationsEXT locations{XR_TYPE_HAND_JOINT_LOCATIONS_EXT};
+                 locations.jointCount = XR_HAND_JOINT_COUNT_EXT;
+                 locations.jointLocations = joints;
++                XrHandTrackingDataSourceStateEXT source{XR_TYPE_HAND_TRACKING_DATA_SOURCE_STATE_EXT};
++                XrHandTrackingAimStateFB aim{XR_TYPE_HAND_TRACKING_AIM_STATE_FB};
++                if (nativeAim) locations.next = &aim;
++                if (g_xr.dataSourceRequested[h])
++                {
++                    source.next = locations.next;
++                    locations.next = &source;
++                }
+                 XrHandJointsLocateInfoEXT info{XR_TYPE_HAND_JOINTS_LOCATE_INFO_EXT};
+                 info.baseSpace = g_xr.local;
+                 info.time = time;
+-                // The fingers as they really are, not wrapped around the controller.
+                 XrHandJointsMotionRangeInfoEXT range{XR_TYPE_HAND_JOINTS_MOTION_RANGE_INFO_EXT};
+                 range.handJointsMotionRange = XR_HAND_JOINTS_MOTION_RANGE_UNOBSTRUCTED_EXT;
+                 if (motionRange)
+                     info.next = &range;
+-                if (!XR_SUCCEEDED(xr.xrLocateHandJointsEXT(g_xr.handTracker[h], &info, &locations)) || !locations.isActive)
++                if (!XR_SUCCEEDED(xr.xrLocateHandJointsEXT(g_xr.handTracker[h], &info, &locations)))
+                     continue;
+-                bool ok = true;
++                if (source.isActive)
++                {
++                    if (source.dataSource == XR_HAND_TRACKING_DATA_SOURCE_CONTROLLER_EXT)
++                        t.source = ga2_vr_gestures::Source::Controller;
++                    else if (source.dataSource == XR_HAND_TRACKING_DATA_SOURCE_UNOBSTRUCTED_EXT)
++                        t.source = ga2_vr_gestures::Source::Unobstructed;
++                }
++                if (!locations.isActive) continue;
++                auto hasPosition = [&](int j) {
++                    const auto &p = joints[j].pose.position;
++                    return (joints[j].locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT) &&
++                           std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z);
++                };
++                const bool systemGesture = (aim.status & (XR_HAND_TRACKING_AIM_SYSTEM_GESTURE_BIT_FB |
++                                                          XR_HAND_TRACKING_AIM_MENU_PRESSED_BIT_FB)) != 0;
++                t.inputValid = !systemGesture && hasPosition(XR_HAND_JOINT_PALM_EXT) &&
++                               hasPosition(XR_HAND_JOINT_WRIST_EXT) && hasPosition(XR_HAND_JOINT_THUMB_TIP_EXT) &&
++                               hasPosition(XR_HAND_JOINT_INDEX_PROXIMAL_EXT) && hasPosition(XR_HAND_JOINT_MIDDLE_PROXIMAL_EXT) &&
++                               std::all_of(std::begin(kFingertips), std::end(kFingertips), hasPosition);
++                t.valid = true;
+                 for (uint32_t j = 0; j < XR_HAND_JOINT_COUNT_EXT; ++j)
+                 {
+                     const XrHandJointLocationEXT &l = joints[j];
+-                    if (!(l.locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT) || !(l.locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT))
+-                    {
+-                        ok = false;
+-                        break;
+-                    }
+-                    t.joint[j] = mul(world, pose(Q{l.pose.orientation.x, l.pose.orientation.y, l.pose.orientation.z, l.pose.orientation.w},
+-                                                 V3{l.pose.position.x, l.pose.position.y, l.pose.position.z}));
++                    const bool oriented = (l.locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT) != 0;
++                    t.valid &= hasPosition(int(j)) && oriented;
++                    XrPosef sample = l.pose;
++                    if (!oriented) sample.orientation = {0, 0, 0, 1};
++                    t.joint[j] = handPose(sample, world);
+                     t.radius[j] = l.radius;
+                 }
+-                t.valid = ok;
++                if (t.inputValid && (aim.status & XR_HAND_TRACKING_AIM_VALID_BIT_FB))
++                {
++                    t.aim = handPose(aim.aimPose, world);
++                    t.aimValid = true;
++                }
+             }
+         }
+ 
+         V3 jointPos(const TrackedHand &t, int j) { return V3{t.joint[j].m[12], t.joint[j].m[13], t.joint[j].m[14]}; }
+ 
+-        // Without a controller: how far the thumb and index tips pinch (0..1), and how far the fingers close (0..1).
+-        float pinchOf(const TrackedHand &t)
+-        {
+-            const V3 d = jointPos(t, XR_HAND_JOINT_THUMB_TIP_EXT) - jointPos(t, XR_HAND_JOINT_INDEX_TIP_EXT);
+-            return std::clamp((0.045f - std::sqrt(dot(d, d))) / 0.03f, 0.0f, 1.0f);
+-        }
+-        float fistOf(const TrackedHand &t)
++        ga2_vr_gestures::Sample gestureSample(const TrackedHand &t)
+         {
+-            float sum = 0.0f;
+-            for (int tip : {XR_HAND_JOINT_MIDDLE_TIP_EXT, XR_HAND_JOINT_RING_TIP_EXT, XR_HAND_JOINT_LITTLE_TIP_EXT})
++            if (!t.inputValid) return {};
++            auto distance = [&](int a, int b) {
++                const V3 d = jointPos(t, a) - jointPos(t, b);
++                return std::sqrt(dot(d, d));
++            };
++            const float size = distance(XR_HAND_JOINT_WRIST_EXT, XR_HAND_JOINT_MIDDLE_PROXIMAL_EXT);
++            if (!(size > 0.04f && size < 0.15f)) return {};
++            ga2_vr_gestures::Sample s;
++            s.valid = true;
++            for (int f = 0; f < 4; ++f)
++                s.pinch[f] = distance(XR_HAND_JOINT_THUMB_TIP_EXT, kFingertips[f]) / size;
++            for (int f = 1; f < 4; ++f)
+             {
+-                const V3 d = jointPos(t, tip) - jointPos(t, XR_HAND_JOINT_PALM_EXT);
+-                sum += std::clamp((0.10f - std::sqrt(dot(d, d))) / 0.05f, 0.0f, 1.0f);
++                const float reach = distance(XR_HAND_JOINT_PALM_EXT, kFingertips[f]) / size;
++                s.curl += std::clamp((1.3f - reach) / 0.65f, 0.0f, 1.0f) / 3.0f;
+             }
+-            return sum / 3.0f;
++            const V3 palm = jointPos(t, XR_HAND_JOINT_PALM_EXT);
++            s.palm = {palm.x, palm.y};
++            return s;
+         }
++
+         // The hand mesh skinned to the tracked joints. false: no tracked hand.
+         bool drawTrackedGlove(const M4 &viewProj, V3 eye, int hand, bool owner, float strength)
+         {
+@@ -2991,12 +3055,15 @@ void main()
+         // fingertip would be (7.5 cm beyond the knuckle: it stays put while the finger curls into a pinch).
+         M4 aimFromHand(const TrackedHand &t)
+         {
++            if (t.aimValid) return t.aim;
+             const V3 knuckle = jointPos(t, XR_HAND_JOINT_INDEX_PROXIMAL_EXT), fingertip = jointPos(t, XR_HAND_JOINT_INDEX_TIP_EXT);
+             const V3 wrist = jointPos(t, XR_HAND_JOINT_WRIST_EXT);
+             V3 fwd = normalize((fingertip - knuckle) * 0.3f + (knuckle - wrist) * 0.7f);
++            if (dot(fwd, fwd) < 0.5f) fwd = {0, 0, -1};
+             const V3 tip = knuckle + fwd * 0.075f;
+             const M4 &palm = t.joint[XR_HAND_JOINT_PALM_EXT];
+             V3 up = normalize(V3{palm.m[4], palm.m[5], palm.m[6]});
++            if (std::abs(dot(up, fwd)) > 0.95f) up = {1, 0, 0};
+             V3 right = normalize(cross(up, V3{-fwd.x, -fwd.y, -fwd.z}));
+             up = cross(V3{-fwd.x, -fwd.y, -fwd.z}, right);
+             M4 a;
+@@ -3016,23 +3083,20 @@ void main()
+                 return false;
+             g_xr.hands[0] = path("/user/hand/left");
+             g_xr.hands[1] = path("/user/hand/right");
+-            auto action = [&](XrAction &out, const char *name, const char *label, XrActionType type, bool perHand = false) {
++            auto action = [&](XrAction &out, const char *name, const char *label, XrActionType type) {
+                 XrActionCreateInfo info{XR_TYPE_ACTION_CREATE_INFO};
+                 std::strcpy(info.actionName, name);
+                 std::strcpy(info.localizedActionName, label);
+                 info.actionType = type;
+-                if (perHand)
+-                {
+-                    info.countSubactionPaths = 2;
+-                    info.subactionPaths = g_xr.hands;
+-                }
++                info.countSubactionPaths = 2;
++                info.subactionPaths = g_xr.hands;
+                 return check(xr.xrCreateAction(g_xr.actions, &info, &out), name);
+             };
+             constexpr XrActionType kBool = XR_ACTION_TYPE_BOOLEAN_INPUT, kFloat = XR_ACTION_TYPE_FLOAT_INPUT,
+                                    kVec2 = XR_ACTION_TYPE_VECTOR2F_INPUT;
+             const bool ok =
+-                action(g_xr.aim, "aim", "Aim (pointer)", XR_ACTION_TYPE_POSE_INPUT, true) &&
+-                action(g_xr.trigger, "trigger", "Point and click (trigger: confirm / fire)", kFloat, true) &&
++                action(g_xr.aim, "aim", "Aim (pointer)", XR_ACTION_TYPE_POSE_INPUT) &&
++                action(g_xr.trigger, "trigger", "Point and click (trigger: confirm / fire)", kFloat) &&
+                 action(g_xr.circle, "circle", "Circle (confirm)", kBool) &&
+                 action(g_xr.cross, "cross", "Cross (cancel)", kBool) &&
+                 action(g_xr.square, "square", "Square", kBool) &&
+@@ -3052,7 +3116,7 @@ void main()
+                 action(g_xr.dpadDown, "dpad_down", "D-pad down (button)", kBool) &&
+                 action(g_xr.dpadLeft, "dpad_left", "D-pad left (button)", kBool) &&
+                 action(g_xr.dpadRight, "dpad_right", "D-pad right (button)", kBool) &&
+-                action(g_xr.haptic, "haptic", "Vibration", XR_ACTION_TYPE_VIBRATION_OUTPUT, true);
++                action(g_xr.haptic, "haptic", "Vibration", XR_ACTION_TYPE_VIBRATION_OUTPUT);
+             if (!ok)
+                 return false;
+ 
+@@ -3075,12 +3139,15 @@ void main()
+                 info.interactionProfile = path(profile.name.c_str());
+                 // Vibration on both hands (every standard profile has it); without it if the runtime refuses.
+                 std::vector<XrActionSuggestedBinding> withHaptics = list;
+-                withHaptics.push_back({g_xr.haptic, path("/user/hand/left/output/haptic")});
+-                withHaptics.push_back({g_xr.haptic, path("/user/hand/right/output/haptic")});
++                if (profile.extension != XR_EXT_HAND_INTERACTION_EXTENSION_NAME)
++                {
++                    withHaptics.push_back({g_xr.haptic, path("/user/hand/left/output/haptic")});
++                    withHaptics.push_back({g_xr.haptic, path("/user/hand/right/output/haptic")});
++                }
+                 info.countSuggestedBindings = uint32_t(withHaptics.size());
+                 info.suggestedBindings = withHaptics.data();
+                 XrResult r = xr.xrSuggestInteractionProfileBindings(g_xr.instance, &info);
+-                if (!XR_SUCCEEDED(r))
++                if (!XR_SUCCEEDED(r) && withHaptics.size() != list.size())
+                 {
+                     info.countSuggestedBindings = uint32_t(list.size());
+                     info.suggestedBindings = list.data();
+@@ -3243,7 +3310,9 @@ void main()
+                 "XR_FB_touch_controller_pro", "XR_META_touch_controller_plus", "XR_EXT_hp_mixed_reality_controller",
+                 "XR_EXT_samsung_odyssey_controller", "XR_BD_controller_interaction", "XR_VALVE_frame_controller_interaction",
+                 // Finger tracking: the joints of both hands (Index and Frame controllers, camera hand tracking).
+-                "XR_EXT_hand_tracking", "XR_EXT_hand_joints_motion_range",
++                XR_EXT_HAND_TRACKING_EXTENSION_NAME, XR_EXT_HAND_JOINTS_MOTION_RANGE_EXTENSION_NAME,
++                XR_EXT_HAND_TRACKING_DATA_SOURCE_EXTENSION_NAME, XR_FB_HAND_TRACKING_AIM_EXTENSION_NAME,
++                XR_EXT_HAND_INTERACTION_EXTENSION_NAME,
+                 // The headset's refresh rate (asked for 90 Hz when it offers more than one).
+                 XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME};
+             if (xr.xrEnumerateInstanceExtensionProperties)
+@@ -3304,6 +3373,8 @@ void main()
+                       load(i, "xrApplyHapticFeedback", xr.xrApplyHapticFeedback) &&
+                       load(i, "xrGetCurrentInteractionProfile", xr.xrGetCurrentInteractionProfile) &&
+                       load(i, "xrPathToString", xr.xrPathToString);
++            load(i, "xrEnumerateBoundSourcesForAction", xr.xrEnumerateBoundSourcesForAction);
++            load(i, "xrGetActionStatePose", xr.xrGetActionStatePose);
+             if (!ok)
+                 return false;
+             XrInstanceProperties props{XR_TYPE_INSTANCE_PROPERTIES};
+@@ -3382,6 +3453,7 @@ void main()
+                 }
+                 else if (event.type == XR_TYPE_EVENT_DATA_INTERACTION_PROFILE_CHANGED)
+                 {
++                    g_xr.refreshHandBindings = true;
+                     // Which controllers the runtime found (and so which suggested bindings apply).
+                     for (int h = 0; h < 2; ++h)
+                     {
+@@ -3391,6 +3463,7 @@ void main()
+                         if (XR_SUCCEEDED(xr.xrGetCurrentInteractionProfile(g_xr.session, g_xr.hands[h], &profile)) &&
+                             profile.interactionProfile != XR_NULL_PATH)
+                             xr.xrPathToString(g_xr.instance, profile.interactionProfile, sizeof(text), &length, text);
++                        g_xr.handProfile[h] = std::strstr(text, "hand_interaction") || std::strstr(text, "fht_hand");
+                         std::fprintf(stderr, "[vr] %s hand controller profile: %s\n", h ? "right" : "left", text);
+                     }
+                 }
+@@ -3398,10 +3471,88 @@ void main()
+             }
+         }
+ 
+-        bool boolean(XrAction action)
++        void refreshHandBindings()
++        {
++            if (!g_xr.refreshHandBindings) return;
++            g_xr.refreshHandBindings = false;
++            g_xr.handBinding[0] = g_xr.handBinding[1] = false;
++            if (!xr.xrEnumerateBoundSourcesForAction) return;
++            XrBoundSourcesForActionEnumerateInfo info{XR_TYPE_BOUND_SOURCES_FOR_ACTION_ENUMERATE_INFO};
++            info.action = g_xr.trigger;
++            uint32_t n = 0;
++            if (!XR_SUCCEEDED(xr.xrEnumerateBoundSourcesForAction(g_xr.session, &info, 0, &n, nullptr)) || !n)
++                return;
++            std::vector<XrPath> sources(n);
++            if (!XR_SUCCEEDED(xr.xrEnumerateBoundSourcesForAction(g_xr.session, &info, uint32_t(sources.size()), &n, sources.data())))
++                return;
++            for (XrPath source : sources)
++            {
++                char text[XR_MAX_PATH_LENGTH]{};
++                uint32_t length = 0;
++                if (!XR_SUCCEEDED(xr.xrPathToString(g_xr.instance, source, sizeof(text), &length, text)))
++                    continue;
++                if (!std::strstr(text, "/input/index_pinch"))
++                    continue;
++                if (std::strncmp(text, "/user/hand/left/", 16) == 0) g_xr.handBinding[0] = true;
++                if (std::strncmp(text, "/user/hand/right/", 17) == 0) g_xr.handBinding[1] = true;
++            }
++        }
++
++        bool aimActive(int h)
++        {
++            if (!xr.xrGetActionStatePose) return true;
++            XrActionStateGetInfo info{XR_TYPE_ACTION_STATE_GET_INFO};
++            info.action = g_xr.aim;
++            info.subactionPath = g_xr.hands[h];
++            XrActionStatePose state{XR_TYPE_ACTION_STATE_POSE};
++            return XR_SUCCEEDED(xr.xrGetActionStatePose(g_xr.session, &info, &state)) && state.isActive;
++        }
++
++        void publishInputCancellation()
++        {
++            auto &table = g_tableView.pose;
++            if (!table.valid) return;
++            for (int h = 0; h < 2; ++h)
++                if (table.hands[h].cancelSerial != g_tableView.cancelSerial[h])
++                {
++                    table.hands[h].valid = false;
++                    table.hands[h].cancelSerial = g_tableView.cancelSerial[h];
++                }
++            ga2_battletable::publishPose(table);
++        }
++
++        void clearXrInput()
++        {
++            g_xr.pad = {};
++            g_xr.mapper = {};
++            g_palm.buttons = 0;
++            g_palm.recentre = false;
++            g_guideFrame.in = {};
++            ps2_mouse::setExternalPointer(false, 0, 0, false, false, false, 0);
++            ga2_vrpointer::publish({});
++            if (!std::exchange(g_xr.inputFocused, false)) return;
++            for (int h = 0; h < 2; ++h)
++            {
++                g_xr.gestures[h] = {};
++                g_xr.hadGestureSample[h] = false;
++                g_xr.triggerNeedsNeutral[h] = true;
++                ++g_tableView.cancelSerial[h];
++                g_tableView.aimValid[h] = false;
++            }
++            publishInputCancellation();
++        }
++
++        XrPath controllerSubaction()
++        {
++            if (g_handOnly[0] == g_handOnly[1]) return XR_NULL_PATH;
++            return g_xr.hands[g_handOnly[0] ? 1 : 0];
++        }
++
++        bool boolean(XrAction action, XrPath hand = XR_NULL_PATH)
+         {
+             XrActionStateGetInfo info{XR_TYPE_ACTION_STATE_GET_INFO};
+             info.action = action;
++            info.subactionPath = hand;
+             XrActionStateBoolean state{XR_TYPE_ACTION_STATE_BOOLEAN};
+             return XR_SUCCEEDED(xr.xrGetActionStateBoolean(g_xr.session, &info, &state)) && state.isActive && state.currentState;
+         }
+@@ -3461,14 +3612,21 @@ void main()
+             g_tableRecentred = false;
+             wasActive = tv.active;
+             const bool menuOpen = ga2_cheat_menu::visible(); // the hands work the menu, not the table
++            static V3 smoothTip[2], smoothFwd[2];
++            static bool smoothed[2]{};
+             for (int h = 0; h < 2; ++h)
+             {
+                 ga2_battletable::Hand &hand = table.hands[h];
++                if (hand.cancelSerial != tv.cancelSerial[h]) smoothed[h] = false;
++                hand.cancelSerial = tv.cancelSerial[h];
+                 hand.valid = tv.aimValid[h] && !menuOpen;
+                 hand.trigger = tv.trigger[h];
+                 hand.grip = tv.grip[h];
+                 if (!hand.valid)
++                {
++                    smoothed[h] = false;
+                     continue;
++                }
+                 const M4 &a = tv.aim[h];
+                 const V3 from{a.m[12], a.m[13], a.m[14]};
+                 const V3 fwd = normalize(V3{-a.m[8], -a.m[9], -a.m[10]});
+@@ -3478,12 +3636,10 @@ void main()
+                 // curls as the trigger is pulled, moving the pointer as it presses); a tracked palm is used for grabs.
+                 // Bare hands (no controller): the aim from the knuckles (aimFromHand: steady while pinching), smoothed.
+                 V3 palm = from - fwd * 0.08f - up * 0.015f;
+-                if (g_tracked[h].valid)
++                if (g_tracked[h].valid || g_tracked[h].inputValid)
+                     palm = jointPos(g_tracked[h], XR_HAND_JOINT_PALM_EXT);
+                 if (g_handOnly[h])
+                 {
+-                    static V3 smoothTip[2], smoothFwd[2];
+-                    static bool smoothed[2] = {false, false};
+                     const float k = smoothed[h] ? 0.35f : 1.0f;
+                     smoothTip[h] = smoothTip[h] + (from - smoothTip[h]) * k;
+                     smoothFwd[h] = normalize(smoothFwd[h] + (fwd - smoothFwd[h]) * k);
+@@ -3493,6 +3649,7 @@ void main()
+                     hand.palm[0] = palm.x, hand.palm[1] = palm.y, hand.palm[2] = palm.z;
+                     continue;
+                 }
++                smoothed[h] = false;
+                 hand.tip[0] = from.x, hand.tip[1] = from.y, hand.tip[2] = from.z;
+                 hand.aim[0] = fwd.x, hand.aim[1] = fwd.y, hand.aim[2] = fwd.z;
+                 hand.palm[0] = palm.x, hand.palm[1] = palm.y, hand.palm[2] = palm.z;
+@@ -3816,18 +3973,20 @@ void main()
+         }
+ 
+         // Actions without subaction paths (every PS2 input except the pointer).
+-        float scalar(XrAction action)
++        float scalar(XrAction action, XrPath hand = XR_NULL_PATH)
+         {
+             XrActionStateGetInfo info{XR_TYPE_ACTION_STATE_GET_INFO};
+             info.action = action;
++            info.subactionPath = hand;
+             XrActionStateFloat state{XR_TYPE_ACTION_STATE_FLOAT};
+             return XR_SUCCEEDED(xr.xrGetActionStateFloat(g_xr.session, &info, &state)) && state.isActive ? state.currentState : 0.0f;
+         }
+ 
+-        ga2_vr_input::Vec2 vector(XrAction action)
++        ga2_vr_input::Vec2 vector(XrAction action, XrPath hand = XR_NULL_PATH)
+         {
+             XrActionStateGetInfo info{XR_TYPE_ACTION_STATE_GET_INFO};
+             info.action = action;
++            info.subactionPath = hand;
+             XrActionStateVector2f state{XR_TYPE_ACTION_STATE_VECTOR2F};
+             if (XR_SUCCEEDED(xr.xrGetActionStateVector2f(g_xr.session, &info, &state)) && state.isActive)
+                 return {state.currentState.x, state.currentState.y};
+@@ -3838,31 +3997,31 @@ void main()
+         ga2_vr_input::Inputs sampleActions()
+         {
+             ga2_vr_input::Inputs in;
+-            in.circle = boolean(g_xr.circle);
+-            in.cross = boolean(g_xr.cross);
+-            in.square = boolean(g_xr.square);
+-            in.triangle = boolean(g_xr.triangle);
+-            in.start = boolean(g_xr.start);
+-            in.select = boolean(g_xr.select);
+-            in.menu = boolean(g_xr.menu);
+-            in.l3 = boolean(g_xr.l3);
+-            in.r3 = boolean(g_xr.r3);
+-            in.l1 = scalar(g_xr.l1);
+-            in.r1 = scalar(g_xr.r1);
+-            in.l2 = scalar(g_xr.l2);
+-            in.r2 = scalar(g_xr.r2);
+-            in.trigger[0] = value(g_xr.trigger, 0);
+-            in.trigger[1] = value(g_xr.trigger, 1);
+-            in.dpad = vector(g_xr.dpad);
++            if (g_handOnly[0] && g_handOnly[1]) return in;
++            const XrPath hand = controllerSubaction();
++            in.circle = boolean(g_xr.circle, hand);
++            in.cross = boolean(g_xr.cross, hand);
++            in.square = boolean(g_xr.square, hand);
++            in.triangle = boolean(g_xr.triangle, hand);
++            in.start = boolean(g_xr.start, hand);
++            in.select = boolean(g_xr.select, hand);
++            in.menu = boolean(g_xr.menu, hand);
++            in.l3 = boolean(g_xr.l3, hand);
++            in.r3 = boolean(g_xr.r3, hand);
++            in.l1 = scalar(g_xr.l1, hand);
++            in.r1 = scalar(g_xr.r1, hand);
++            in.l2 = scalar(g_xr.l2, hand);
++            in.r2 = scalar(g_xr.r2, hand);
++            in.dpad = vector(g_xr.dpad, hand);
+             // D-pad buttons (Steam Frame) push the D-pad all the way.
+-            if (boolean(g_xr.dpadUp)) in.dpad.y = 1.0f;
+-            if (boolean(g_xr.dpadDown)) in.dpad.y = -1.0f;
+-            if (boolean(g_xr.dpadLeft)) in.dpad.x = -1.0f;
+-            if (boolean(g_xr.dpadRight)) in.dpad.x = 1.0f;
+-            in.leftStick = vector(g_xr.leftStick);
+-            in.rightStick = vector(g_xr.rightStick);
+-            in.facePad = vector(g_xr.facePad);
+-            in.facePadClick = boolean(g_xr.facePadClick);
++            if (boolean(g_xr.dpadUp, hand)) in.dpad.y = 1.0f;
++            if (boolean(g_xr.dpadDown, hand)) in.dpad.y = -1.0f;
++            if (boolean(g_xr.dpadLeft, hand)) in.dpad.x = -1.0f;
++            if (boolean(g_xr.dpadRight, hand)) in.dpad.x = 1.0f;
++            in.leftStick = vector(g_xr.leftStick, hand);
++            in.rightStick = vector(g_xr.rightStick, hand);
++            in.facePad = vector(g_xr.facePad, hand);
++            in.facePadClick = boolean(g_xr.facePadClick, hand);
+             return in;
+         }
+ 
+@@ -4227,13 +4386,19 @@ void main()
+             return;
+         pollEvents();
+         if (!g_xr.running)
++        {
++            clearXrInput();
+             return;
++        }
+         rlDrawRenderBatchActive();
+ 
+         XrFrameWaitInfo waitInfo{XR_TYPE_FRAME_WAIT_INFO};
+         XrFrameState frameState{XR_TYPE_FRAME_STATE};
+         if (!check(xr.xrWaitFrame(g_xr.session, &waitInfo, &frameState), "xrWaitFrame"))
++        {
++            clearXrInput();
+             return;
++        }
+         // The game's frame rate cap follows the headset's refresh rate (the governor still lowers the rate when
+         // the PC cannot keep up; the settings menu can lower the cap until the headset's rate changes). The rate is
+         // the median of the last 90 predicted display periods; stalls (below 50 Hz) do not count and the cap moves
+@@ -4287,7 +4452,14 @@ void main()
+         XrActionsSyncInfo sync{XR_TYPE_ACTIONS_SYNC_INFO};
+         sync.countActiveActionSets = 1;
+         sync.activeActionSets = &active;
+-        xr.xrSyncActions(g_xr.session, &sync);
++        const bool inputFocused = xr.xrSyncActions(g_xr.session, &sync) == XR_SUCCESS;
++        if (inputFocused)
++        {
++            g_xr.inputFocused = true;
++            refreshHandBindings();
++        }
++        else
++            clearXrInput();
+         {
+             static const bool padLog = std::getenv("GA2_VR_PAD_LOG") != nullptr;
+             static int frames = 0;
+@@ -4311,8 +4483,7 @@ void main()
+         float pointerX = 0, pointerY = 0;
+         bool pointerHit = false;
+         const ga2_vr_input::Inputs *script = scriptedInputs(ga2_activity::gameSeconds());
+-        float triggers[2] = {script ? script->trigger[0] : value(g_xr.trigger, 0),
+-                             script ? script->trigger[1] : value(g_xr.trigger, 1)};
++        float triggers[2] = {};
+         // The battle table (ga2_battletable.h): the game says when the tactical map is shown in table mode.
+         g_tableView.state = ga2_battletable::latest();
+         g_tableView.active = g_tableView.state.active;
+@@ -4333,38 +4504,76 @@ void main()
+         }
+         ga2_pgs::setTableSplit(g_tableView.active || g_battleHolo); // the HUD apart from the scene (the hologram is the scene alone)
+         g_tableView.aimValid[0] = g_tableView.aimValid[1] = false;
+-        locateHands(frameState.predictedDisplayTime, world);
+-        float grips[2] = {script ? script->l1 : scalar(g_xr.l1), script ? script->r1 : scalar(g_xr.r1)};
++        using HandMode = ga2_vr_gestures::Mode;
++        const char *handSetting = ga2_settings::value(ga2_options::VrHandInput);
++        const HandMode handMode = std::strcmp(handSetting, "hands") == 0 ? HandMode::Hands :
++                                  std::strcmp(handSetting, "controllers") == 0 ? HandMode::Controllers : HandMode::Auto;
++        locateHands(frameState.predictedDisplayTime, world, handMode);
++        XrSpaceLocation aimLocation[2] = {{XR_TYPE_SPACE_LOCATION}, {XR_TYPE_SPACE_LOCATION}};
++        bool hasAim[2]{}, interrupted = false;
++        ga2_vr_gestures::Controls hands[2];
+         for (int h = 0; h < 2; ++h)
+         {
+-            g_tableView.trigger[h] = triggers[h];
+-            g_tableView.grip[h] = grips[h];
+-            g_tableView.grabbing[h] = g_tableView.active && grips[h] > 0.6f;
++            hasAim[h] = inputFocused && aimActive(h) &&
++                        XR_SUCCEEDED(xr.xrLocateSpace(g_xr.aimSpace[h], g_xr.local, frameState.predictedDisplayTime, &aimLocation[h])) &&
++                        (aimLocation[h].locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT) &&
++                        (aimLocation[h].locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT);
++            const auto &tracked = g_tracked[h];
++            const bool wasHands = g_handOnly[h];
++            g_handOnly[h] = !script && ga2_vr_gestures::useHands(handMode, tracked.source, g_xr.handProfile[h],
++                                                                g_xr.handBinding[h], tracked.inputValid || tracked.valid, hasAim[h]);
++            if (inputFocused && wasHands != g_handOnly[h])
++                std::fprintf(stderr, "[vr] %s hand input: %s\n", h ? "right" : "left",
++                             g_handOnly[h] ? "hand tracking" : "controller bindings");
++            const auto sample = inputFocused && g_handOnly[h] ? gestureSample(tracked) : ga2_vr_gestures::Sample{};
++            if (inputFocused && (wasHands != g_handOnly[h] || (g_xr.hadGestureSample[h] && !sample.valid)))
++            {
++                ++g_tableView.cancelSerial[h];
++                g_xr.triggerNeedsNeutral[h] = true;
++                g_xr.gestures[h] = {};
++                interrupted = true;
++            }
++            g_xr.hadGestureSample[h] = sample.valid;
++            hands[h] = g_xr.gestures[h].step(sample, h == 1, !g_tableView.active, GetTime());
+         }
++        if (interrupted) publishInputCancellation();
++        ga2_vr_input::Inputs in = script ? *script : inputFocused ? sampleActions() : ga2_vr_input::Inputs{};
++        float grips[2] = {in.l1, in.r1};
++        std::array<ga2_vr_input::Vec2, 2> hits{};
+         for (int h = 0; h < 2; ++h)
+         {
+-            XrSpaceLocation loc{XR_TYPE_SPACE_LOCATION};
+-            const bool controller = XR_SUCCEEDED(xr.xrLocateSpace(g_xr.aimSpace[h], g_xr.local, frameState.predictedDisplayTime, &loc)) &&
+-                                    (loc.locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT) &&
+-                                    (loc.locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT);
+-            g_handOnly[h] = !controller && g_tracked[h].valid && !script;
++            const bool handBinding = g_xr.handProfile[h] || g_xr.handBinding[h];
++            const auto &tracked = g_tracked[h];
++            triggers[h] = script ? script->trigger[h] : inputFocused ? value(g_xr.trigger, h) : 0.0f;
++            bool bareAim = false;
+             if (g_handOnly[h])
+             {
+-                // No controller in this hand, but a tracked hand: pinch = trigger, fist = grip, the index finger aims.
+-                triggers[h] = pinchOf(g_tracked[h]);
+-                grips[h] = fistOf(g_tracked[h]);
+-                g_tableView.trigger[h] = triggers[h];
+-                g_tableView.grip[h] = grips[h];
+-                g_tableView.grabbing[h] = g_tableView.active && grips[h] > 0.6f;
++                // A profile that can supply an aim and pinch without joint data still provides basic pointing.
++                const bool actionOnly = inputFocused && g_xr.handProfile[h] && !g_xr.handTracker[h];
++                if (actionOnly)
++                    grips[h] = scalar(h == 0 ? g_xr.l1 : g_xr.r1, g_xr.hands[h]);
++                else
++                {
++                    ga2_vr_gestures::apply(in, hands[h], h == 1);
++                    triggers[h] = hands[h].trigger;
++                    grips[h] = hands[h].grip;
++                    bareAim = inputFocused && tracked.inputValid;
++                    if (!bareAim) hasAim[h] = false;
++                }
+             }
+-            if (triggers[h] > 0.6f)
+-                g_xr.activeHand = h;
+-            if (!controller && !g_handOnly[h])
++            if (!script && g_xr.triggerNeedsNeutral[h])
++            {
++                if ((hasAim[h] || bareAim) && triggers[h] < 0.4f) g_xr.triggerNeedsNeutral[h] = false;
++                triggers[h] = 0.0f;
++            }
++            g_tableView.trigger[h] = triggers[h];
++            g_tableView.grip[h] = grips[h];
++            g_tableView.grabbing[h] = g_tableView.active && grips[h] > 0.6f;
++            if (!hasAim[h] && !bareAim)
+                 continue;
+-            const M4 aim = controller ? mul(world, pose(Q{loc.pose.orientation.x, loc.pose.orientation.y, loc.pose.orientation.z,
+-                                                          loc.pose.orientation.w},
+-                                                        V3{loc.pose.position.x, loc.pose.position.y, loc.pose.position.z}))
+-                                      : aimFromHand(g_tracked[h]);
++            const M4 aim = hasAim[h] && (!bareAim || (handBinding && !tracked.aimValid))
++                               ? handPose(aimLocation[h].pose, world)
++                               : aimFromHand(tracked);
+             const V3 from{aim.m[12], aim.m[13], aim.m[14]};
+             const V3 dir = normalize(V3{-aim.m[8], -aim.m[9], -aim.m[10]});
+             g_tableView.aim[h] = aim;
+@@ -4377,18 +4586,30 @@ void main()
+             float px = 0, py = 0;
+             l.hit = hitScreen(from, dir, wide, srcWidth, srcHeight, point, px, py);
+             l.to = l.hit ? point : from + dir * 8.0f;
+-            l.active = h == g_xr.activeHand;
+-            if (l.hit && h == g_xr.activeHand)
+-            {
+-                pointerHit = true;
+-                pointerX = px;
+-                pointerY = py;
+-            }
++            hits[h] = {px, py};
++        }
++        // Resolve which laser owns the pointer before reading either hit.
++        static bool wasPulled[2]{};
++        for (int h = 0; h < 2; ++h)
++        {
++            const bool pulled = triggers[h] > 0.6f;
++            if (lasers[h].visible && pulled && !wasPulled[h]) g_xr.activeHand = h;
++            wasPulled[h] = pulled;
++        }
++        if (!lasers[g_xr.activeHand].visible && lasers[g_xr.activeHand ^ 1].visible)
++            g_xr.activeHand ^= 1;
++        Laser &pointer = lasers[g_xr.activeHand];
++        if (pointer.visible)
++        {
++            pointer.active = true;
++            pointerHit = pointer.hit;
++            pointerX = hits[g_xr.activeHand].x;
++            pointerY = hits[g_xr.activeHand].y;
+         }
+         const bool stereo = stereoShowing();
+         // Scripted input (GA2_VR_INPUT_SCRIPT) replaces the hands entirely: the lasers point at nothing (and the
+         // window's own mouse, which a headless desktop may wiggle, stays out of the menus).
+-        const bool pointerOffScreen = script != nullptr || g_tableView.active;
++        const bool pointerOffScreen = script != nullptr || g_tableView.active || !inputFocused;
+         if (pointerOffScreen)
+         {
+             pointerHit = false;
+@@ -4426,7 +4647,6 @@ void main()
+         }
+         ps2_mouse::setExternalPointer(pointerHit || pointerOffScreen, pointerX, pointerY, triggers[g_xr.activeHand] > 0.6f && !cheatMenuOpen, false, false, 0.0f);
+         {
+-            ga2_vr_input::Inputs in = script ? *script : sampleActions();
+             in.trigger[0] = triggers[0];
+             in.trigger[1] = triggers[1];
+             if (g_handOnly[0])
+@@ -4465,7 +4685,7 @@ void main()
+                 if (g_guide.consumesA())
+                     in.circle = false;
+                 if (g_guide.consumesMenu())
+-                    in.menu = false;
++                    in.menu = in.start = in.select = false;
+             }
+             if (GetTime() < g_palm.buttonsUntil)
+                 in.extraButtons = g_palm.buttons;
+diff --git a/ps2xRuntime/src/lib/ga2_vr_bindings.h b/ps2xRuntime/src/lib/ga2_vr_bindings.h
+index 08bdb92..6e739b8 100644
+--- a/ps2xRuntime/src/lib/ga2_vr_bindings.h
++++ b/ps2xRuntime/src/lib/ga2_vr_bindings.h
+@@ -97,6 +97,15 @@ namespace ga2_vr_bindings
+                 return b;
+             };
+ 
++            // A hand-tracking runtime can supply a pointer and pinch/grasp actions in addition to its joints.
++            {
++                std::vector<B> b;
++                poses(b);
++                bothHands(b, Act::Trigger, "pinch_ext/value");
++                shoulders(b, "grasp_ext/value");
++                out.push_back({"/interaction_profiles/ext/hand_interaction_ext", "XR_EXT_hand_interaction", std::move(b)});
++            }
++
+             // Simple controllers: a pull of either select is the trigger, the left menu
+             // button Start / Select, the right one Cross. No sticks, so no D-pad.
+             {
+diff --git a/ps2xRuntime/src/lib/ga2_vr_gestures.h b/ps2xRuntime/src/lib/ga2_vr_gestures.h
+new file mode 100644
+index 0000000..05efb81
+--- /dev/null
++++ b/ps2xRuntime/src/lib/ga2_vr_gestures.h
+@@ -0,0 +1,116 @@
++#pragma once
++
++#include "ga2_vr_input.h"
++
++#include <array>
++#include <cmath>
++#include <cstddef>
++
++namespace ga2_vr_gestures
++{
++    enum class Mode { Auto, Hands, Controllers };
++    enum class Source { Unknown, Unobstructed, Controller };
++
++    inline bool useHands(Mode mode, Source source, bool handProfile, bool pinchBinding, bool joints, bool controllerPose)
++    {
++        if (mode == Mode::Controllers) return false;
++        if (mode == Mode::Hands && joints) return true;
++        if (source == Source::Controller) return false;
++        if (pinchBinding) return true;
++        return source == Source::Unobstructed || handProfile || (joints && !controllerPose);
++    }
++
++    // Distances as fractions of wrist-to-middle-knuckle length. Only the
++    // nearest finger can pinch, and an active pinch owns the thumb until release.
++    struct Sample
++    {
++        bool valid = false;
++        std::array<float, 4> pinch{}; // index, middle, ring, little
++        float curl = 0.0f;            // 1 is a closed fist
++        ga2_vr_input::Vec2 palm;      // in the recentred play space, metres
++    };
++
++    struct Controls
++    {
++        float trigger = 0.0f, grip = 0.0f;
++        ga2_vr_input::Vec2 stick;
++        bool middle = false, ring = false, little = false;
++        bool start = false, select = false;
++    };
++
++    class Hand
++    {
++    public:
++        Controls step(const Sample &s, bool right, bool allowStick, double now)
++        {
++            if (!s.valid)
++            {
++                *this = {};
++                return {};
++            }
++            const auto closest = std::min_element(s.pinch.begin(), s.pinch.end());
++            if (!armed_)
++            {
++                if (*closest > kOpen && s.curl < kGripOff) armed_ = true;
++                return {};
++            }
++
++            const int last = finger_;
++            if (finger_ >= 0 && s.pinch[std::size_t(finger_)] > kOpen)
++            {
++                finger_ = -1;
++                waitForOpen_ = true;
++            }
++            if (*closest > kOpen) waitForOpen_ = false;
++            if (finger_ < 0 && last < 0 && !waitForOpen_ && !fist_ && s.curl < kGripOn && *closest < kClose)
++                finger_ = int(closest - s.pinch.begin());
++            if (finger_ == 3 && last != 3) menuSince_ = now;
++            if (right && last == 3 && finger_ != 3 && now - menuSince_ < ga2_vr_input::kMenuHold)
++                startUntil_ = now + ga2_vr_input::kTapPulse;
++
++            const bool held = finger_ < 0 && s.curl > (fist_ ? kGripOff : kGripOn);
++            if (held && (!fist_ || !allowStick || !hadStick_)) anchor_ = s.palm;
++            fist_ = held;
++            hadStick_ = allowStick;
++
++            Controls out;
++            out.trigger = finger_ == 0 ? 1.0f : 0.0f;
++            out.grip = held ? 1.0f : 0.0f;
++            if (held && allowStick)
++                out.stick = {(s.palm.x - anchor_.x) / 0.11f, (s.palm.y - anchor_.y) / 0.11f};
++            out.middle = finger_ == 1;
++            out.ring = finger_ == 2;
++            out.little = !right && finger_ == 3;
++            out.start = right && now < startUntil_;
++            out.select = right && finger_ == 3 && now - menuSince_ >= ga2_vr_input::kMenuHold;
++            return out;
++        }
++
++    private:
++        static constexpr float kClose = 0.29f, kOpen = 0.43f;
++        static constexpr float kGripOn = 0.70f, kGripOff = 0.50f;
++        bool armed_ = false, waitForOpen_ = false, fist_ = false, hadStick_ = false;
++        int finger_ = -1;
++        double menuSince_ = 0.0, startUntil_ = -1.0;
++        ga2_vr_input::Vec2 anchor_;
++    };
++
++    inline void apply(ga2_vr_input::Inputs &in, const Controls &hand, bool right)
++    {
++        if (right)
++        {
++            in.cross |= hand.middle;
++            in.r3 |= hand.ring;
++            in.start |= hand.start;
++            in.select |= hand.select;
++            if (hand.grip > 0.0f) in.rightStick = hand.stick;
++        }
++        else
++        {
++            in.square |= hand.middle;
++            in.l3 |= hand.ring;
++            in.triangle |= hand.little;
++            if (hand.grip > 0.0f) in.dpad = in.leftStick = hand.stick;
++        }
++    }
++}
+diff --git a/ps2xTest/src/ga2_vr_input_tests.cpp b/ps2xTest/src/ga2_vr_input_tests.cpp
+index b251b49..d46870f 100644
+--- a/ps2xTest/src/ga2_vr_input_tests.cpp
++++ b/ps2xTest/src/ga2_vr_input_tests.cpp
+@@ -1,6 +1,7 @@
+ #include "MiniTest.h"
+ 
+ #include "ga2_vr_bindings.h"
++#include "ga2_vr_gestures.h"
+ #include "ga2_vr_input.h"
+ #include "ga2_vrguide.h"
+ 
+@@ -177,6 +178,18 @@ namespace
+ 
+     Paths specFor(const std::string &profile)
+     {
++        if (profile == "/interaction_profiles/ext/hand_interaction_ext")
++        {
++            Paths out;
++            for (const char *side : {"left", "right"})
++            {
++                const std::string root = std::string("/user/hand/") + side + "/input/";
++                out[root + "aim/pose"] = 'p';
++                out[root + "pinch_ext/value"] = 'f';
++                out[root + "grasp_ext/value"] = 'f';
++            }
++            return out;
++        }
+         if (profile.find("valve/frame") != std::string::npos)
+             return framePaths();
+         if (profile.find("oculus/touch") != std::string::npos || profile.find("touch_controller_pro") != std::string::npos ||
+@@ -675,6 +688,92 @@ void register_ga2_vr_input_tests()
+         });
+     });
+ 
++    MiniTest::Case("VrHandGestures", [](TestCase &tc) {
++        using namespace ga2_vr_gestures;
++        const Sample open{true, {1, 1, 1, 1}, 0};
++        tc.Run("controller, skeletal and emulated hands are selected per side", [](TestCase &t) {
++            t.IsFalse(useHands(Mode::Auto, Source::Controller, true, true, true, true), "explicit controller");
++            t.IsTrue(useHands(Mode::Auto, Source::Unobstructed, false, false, true, true), "tracking source overrides aim");
++            t.IsTrue(useHands(Mode::Auto, Source::Unknown, false, true, true, true), "UmeFrame or Steam Link pinch binding");
++            t.IsTrue(useHands(Mode::Auto, Source::Unknown, true, false, false, true), "OpenXR hand action profile");
++            t.IsTrue(useHands(Mode::Auto, Source::Unknown, false, false, true, false), "joints without controller");
++            t.IsFalse(useHands(Mode::Auto, Source::Unknown, false, false, true, true), "ambiguous pose stays a controller");
++            t.IsTrue(useHands(Mode::Hands, Source::Controller, false, false, true, true), "override ambiguous remap");
++            t.IsFalse(useHands(Mode::Controllers, Source::Unobstructed, true, true, true, true), "controller override");
++        });
++        tc.Run("pinch hysteresis, neutral handover, and tracking loss", [open](TestCase &t) {
++            Hand h;
++            Sample index = open;
++            index.pinch[0] = 0.20f;
++            t.Equals(h.step(index, false, true, 0).trigger, 0.0f, "closed when first acquired");
++            h.step(open, false, true, 0.1);
++            t.Equals(h.step(index, false, true, 0.2).trigger, 1.0f, "press");
++            index.pinch[0] = 0.38f;
++            index.pinch[1] = 0.19f;
++            const auto held = h.step(index, false, true, 0.3);
++            t.Equals(held.trigger, 1.0f, "steady inside hysteresis");
++            t.IsFalse(held.middle, "adjacent finger cannot steal the pinch");
++            index.pinch[0] = 1.0f;
++            t.Equals(h.step(index, false, true, 0.4).trigger, 0.0f, "release");
++            t.IsFalse(h.step(index, false, true, 0.5).middle, "waits for the thumb to separate");
++            h.step({}, false, true, 0.6);
++            t.IsFalse(h.step(index, false, true, 0.7).middle, "reacquisition cannot click");
++            h.step(open, false, true, 0.8);
++            t.IsTrue(h.step(index, false, true, 0.9).middle, "opens then clicks normally");
++        });
++        tc.Run("controls preserve the other hand and reach both stick clicks", [open](TestCase &t) {
++            Hand left, right;
++            left.step(open, false, false, 0);
++            right.step(open, true, false, 0);
++            Sample ring = open;
++            ring.pinch[2] = 0.1f;
++            Inputs in;
++            in.cross = true; // another input can remain pressed
++            apply(in, left.step(ring, false, false, 0.1), false);
++            apply(in, right.step(ring, true, false, 0.1), true);
++            Mapper mapper;
++            t.IsTrue(has(mapper.step(in, 0.1), kCross | kL3 | kR3), "two ring pinches open the cheat menu");
++            left.step(open, false, false, 0.2);
++            Sample little = open;
++            little.pinch[3] = 0.1f;
++            Inputs triangle;
++            apply(triangle, left.step(little, false, false, 0.3), false);
++            t.IsTrue(has(mapper.step(triangle, 0.3), kTriangle), "left little pinch");
++        });
++        tc.Run("right little pinch taps Start or holds Select, an interruption presses neither", [open](TestCase &t) {
++            Hand h;
++            h.step(open, true, true, 0);
++            Sample little = open;
++            little.pinch[3] = 0.1f;
++            t.IsFalse(h.step(little, true, true, 1.0).start, "no button on initial press");
++            t.IsTrue(h.step(open, true, true, 1.2).start, "short release");
++            h.step(little, true, true, 2.0);
++            t.IsTrue(h.step(little, true, true, 2.7).select, "held");
++            t.IsFalse(h.step(open, true, true, 2.8).start, "no tap after hold");
++            h.step(little, true, true, 3.0);
++            h.step({}, true, true, 3.1);
++            t.IsFalse(h.step(open, true, true, 3.2).start, "loss is not a short release");
++        });
++        tc.Run("fists grab the table and act as joysticks outside it", [open](TestCase &t) {
++            Hand h;
++            h.step(open, false, false, 0);
++            Sample fist = open;
++            fist.curl = 1.0f;
++            fist.pinch[0] = 0.1f;
++            t.Equals(h.step(fist, false, false, 0.1).trigger, 0.0f, "grasp not accidental pinch");
++            fist.palm.x = 0.11f;
++            t.Equals(h.step(fist, false, false, 0.2).stick.x, 0.0f, "no stick on the table");
++            t.Equals(h.step(fist, false, true, 0.3).stick.x, 0.0f, "re-anchor when changing scene");
++            fist.palm.x = 0.23f;
++            Inputs in;
++            apply(in, h.step(fist, false, true, 0.4), false);
++            Mapper mapper;
++            t.IsTrue(mapper.step(in, 0.4).leftActive, "left analog stick");
++            t.IsTrue(has(mapper.step(in, 0.4), kRight), "menu D-pad");
++            t.Equals(h.step({}, false, true, 0.5).grip, 0.0f, "loss releases grasp");
++        });
++    });
++
+     MiniTest::Case("VrBindings", [](TestCase &tc) {
+         tc.Run("every suggested path is valid for its profile, has a matching type and is not duplicated", [](TestCase &t) {
+             for (const auto &profile : ga2_vr_bindings::profiles())
+@@ -696,6 +795,7 @@ void register_ga2_vr_input_tests()
+ 
+         tc.Run("profiles that need an extension name it, the others are core", [](TestCase &t) {
+             const std::map<std::string, std::string> expected = {
++                {"/interaction_profiles/ext/hand_interaction_ext", "XR_EXT_hand_interaction"},
+                 {"/interaction_profiles/khr/simple_controller", ""},
+                 {"/interaction_profiles/oculus/touch_controller", ""},
+                 {"/interaction_profiles/valve/index_controller", ""},
+@@ -724,6 +824,7 @@ void register_ga2_vr_input_tests()
+         tc.Run("every profile reaches confirm, cancel, Start, Select and the pointer", [](TestCase &t) {
+             for (const auto &profile : ga2_vr_bindings::profiles())
+             {
++                if (profile.extension == "XR_EXT_hand_interaction") continue; // other buttons come from the skeleton
+                 const std::set<Act> a = bound(profile);
+                 const auto have = [&](Act x) { return a.count(x) != 0; };
+                 t.IsTrue(have(Act::Aim) && have(Act::Trigger), profile.name + ": aim and trigger (pointer, confirm, fire)");

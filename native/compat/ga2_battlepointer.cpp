@@ -742,6 +742,12 @@ namespace
 
         // The hand that presses: tracked or, briefly after losing tracking, as last seen (a drag survives a dropout).
         ga2_battletable::Hand hands[2] = {pose.hands[0], pose.hands[1]};
+        if (g_table.pressed && hands[g_table.hand].cancelSerial != g_table.lastHand.cancelSerial)
+        {
+            g_table.pressed = g_table.pressSelected = false;
+            g_table.pressUnit = 0;
+            g_table.lostAt = 0;
+        }
         if (g_table.pressed)
         {
             ga2_battletable::Hand &ph = hands[g_table.hand];
