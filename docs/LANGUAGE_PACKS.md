@@ -110,8 +110,9 @@ records, the caption for zero-based record `i` is `#(NUM+i)`, formatted as a
 three-digit key. For example, in a section with `NUM=2`, put the caption for
 the first voice under `#002`. Keep each caption short enough for the battle
 text box. Leave slots empty for voices whose dialogue is already shown by a
-script. Use `tools/modding/ga2scripts.py build --extra <dir>` with the original
-archive paths below that directory to apply the tables in a pack.
+script. Use `tools/modding/ga2scripts.py build <disc.iso> <script-dir> <mods-dir> --target strm --extra <table-dir>`
+to include the tables in your pack. Mirror the original archive paths inside
+`<table-dir>`. For a captions-only build, use an empty `<script-dir>`.
 
 Thanks to [icey9527](https://github.com/icey9527) for documenting the native
 voice callback, subtitle slots and timing in

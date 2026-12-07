@@ -254,15 +254,15 @@ def cmd_build(args) -> int:
         listed = idx.files()
         changed.update({p: d for p, d in extra_files.items() if p in listed})
     dest = Path(args.mods) / program
-    if not changed:
+    if not changed and (args.target != "strm" or not extra_files):
         print("no script or extra file differs from the disc; nothing written")
         return 0
-    dest.mkdir(parents=True, exist_ok=True)
     names = idx.archive_names()
     arc_off = {n: idx.u32(0x30 + 32 * i) for i, n in enumerate(names)}
     files = allp.files()
 
     if args.target == "all":
+        dest.mkdir(parents=True, exist_ok=True)
         out_name = "ALL.DAT"
         tmp = dest / (out_name + ".tmp")
         src.copy_to(out_name, tmp)
@@ -324,6 +324,7 @@ def cmd_build(args) -> int:
                 continue
             idx.set_file(irec, off, len(data), len(blob), archive=strm_off)
             print(f"{path}: {len(data)} bytes, stored {len(blob)} at STRM.DAT+{off:#x}")
+        groups_changed = 0
         if extra_files:
             # The game also loads tables from FSTS packs (load groups in
             # ADV.DAT, SLG.DAT, ...), located through IDX.DAT's group table:
@@ -350,6 +351,13 @@ def cmd_build(args) -> int:
                     print(f"group {name} ({archive}): {len(hit)} file(s) replaced, pack at STRM.DAT+{at:#x}")
                 if packs[key]:
                     idx.set_group(entry, strm_off, *packs[key])
+                    groups_changed += 1
+        if not changed and not groups_changed:
+            print("no extra files matched a disc load group; nothing written")
+            return 0
+        if groups_changed:
+            print(f"updated {groups_changed} load group(s)")
+        dest.mkdir(parents=True, exist_ok=True)
         out.align(2048)
         out.write(dest / "STRM.DAT")
     (dest / "IDX.DAT").write_bytes(bytes(idx.data))

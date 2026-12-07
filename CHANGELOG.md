@@ -9,8 +9,9 @@
   independently for each hand and cancels a drag if that source is interrupted.
 - Language packs can add battle voice captions to Zettai Ryouiki no Tobira's
   stage voice tables. Captions follow the original voice callback and have
-  their own Battle subtitles setting. Thanks to icey9527 for identifying the
-  native subtitle slots and voice timing.
+  their own Battle subtitles setting. The pack builder can build captions
+  without changes to the story scripts. Thanks to icey9527 for identifying
+  the native subtitle slots and voice timing.
 - Changes made in the in-game F2 settings menu carry back to the launcher and
   persist when you close it or start another game.
 - Copying older saves and settings into a portable installation switches to the
