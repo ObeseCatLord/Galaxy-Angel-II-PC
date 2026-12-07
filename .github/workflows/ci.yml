@@ -56,10 +56,12 @@ jobs:
       - name: Configure
         run: tools/configure_runtime.sh
       - name: Build
-        run: cmake --build private/build/ga2-runtime --target ps2_recomp ps2_analyzer ps2_runtime ga2 ps2x_tests --parallel 4
+        run: cmake --build private/build/ga2-runtime --target ps2_recomp ps2_analyzer ps2_runtime ga2 ps2x_tests ps2_iop_import_tests --parallel 4
       - name: Unit tests
         working-directory: private/worktrees/ga2-runtime/ps2xTest
         run: GA2_GS=cpu ../../../build/ga2-runtime/ps2xTest/ps2x_tests
+      - name: IOP import tests
+        run: private/build/ga2-runtime/ps2xIOP/ps2_iop_import_tests
       - name: Launcher version
         run: private/build/ga2-runtime/ga2/bin/ga2 --version
 

@@ -1,0 +1,39 @@
+From d002c3e06802a24e7a79c94b306a7c53170e952c Mon Sep 17 00:00:00 2001
+From: ObeseCatLord <6099645+ObeseCatLord@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 12:24:51 -0600
+Subject: [PATCH] Allow top-down IOP allocations across the full pool
+
+---
+ ps2xIOP/src/emulator/core/iop_memory.cpp | 2 +-
+ ps2xIOP/tests/iop_import_tests.cpp       | 5 +++++
+ 2 files changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/ps2xIOP/src/emulator/core/iop_memory.cpp b/ps2xIOP/src/emulator/core/iop_memory.cpp
+index c71446c..fea1ee6 100644
+--- a/ps2xIOP/src/emulator/core/iop_memory.cpp
++++ b/ps2xIOP/src/emulator/core/iop_memory.cpp
+@@ -616,7 +616,7 @@ namespace ps2x::iop::detail
+ 
+     uint32_t IopMemory::allocateLast(uint32_t size, uint32_t alignment)
+     {
+-        if (size > HeapLimit - HeapBase)
++        if (size > HeapLimit - PoolBase)
+             return 0u;
+         size = alignUp(std::max(size, 1u), 16u);
+         alignment = std::max<uint32_t>(alignment, 4u);
+diff --git a/ps2xIOP/tests/iop_import_tests.cpp b/ps2xIOP/tests/iop_import_tests.cpp
+index f0bb438..dfedf9c 100644
+--- a/ps2xIOP/tests/iop_import_tests.cpp
++++ b/ps2xIOP/tests/iop_import_tests.cpp
+@@ -475,6 +475,11 @@ namespace
+         memory.reset();
+         if (!expect(memory.allocateLowest(0x2000u, 16u) == image, "module image placement changed"))
+             return false;
++        const uint32_t high = memory.allocateLast(largest, 16u);
++        if (!expect(high == IopMemory::HeapLimit - largest && memory.maxFreeMemory() < largest,
++                    "the largest free block could not be allocated from the top") ||
++            !expect(memory.freeAllocation(high), "could not free the largest high block"))
++            return false;
+         const uint32_t first = memory.allocateLast(0x470u, 16u);
+         if (!expect(first == IopMemory::HeapLimit - 0x470u, "high allocation above a module image"))
+             return false;

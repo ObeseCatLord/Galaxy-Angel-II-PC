@@ -165,6 +165,8 @@ python3 tools/ga2.py build
 python3 tools/package.py private/build/ga2-runtime dist
 ```
 
+出力先には、新しいディレクトリか空のディレクトリを指定してください。
+
 `dist/` にリリース版と同じ構成のフォルダができます。フルビルドには 16 コアで
 約 1 時間かかります。
 

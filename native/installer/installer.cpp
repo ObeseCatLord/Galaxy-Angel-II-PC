@@ -92,26 +92,19 @@ namespace inst
             if (!platform::replaceFile(temp, file, error)) throw std::runtime_error("cannot write " + pathUtf8(file) + ": " + error);
         }
 
-        std::string versionOfLauncher(const fs::path &launcher)
+        std::string packagedVersion(const fs::path &dir)
         {
-            std::string output;
-            try
-            {
-                if (platform::run({pathUtf8(launcher), "--version"}, &output) != 0) return {};
-            }
-            catch (...)
-            {
+            std::error_code error;
+            const fs::path file = dir / "VERSION";
+            if (!fs::is_regular_file(fs::symlink_status(file, error)) || fs::file_size(file, error) > 64 || error)
                 return {};
-            }
-            // "Galaxy Angel II PC 0.10.0"
-            std::istringstream lines(output);
-            for (std::string line; std::getline(lines, line);)
-            {
-                if (!line.empty() && line.back() == '\r') line.pop_back();
-                const std::string prefix = "Galaxy Angel II PC ";
-                if (line.rfind(prefix, 0) == 0) return line.substr(prefix.size());
-            }
-            return {};
+            std::ifstream in(file);
+            std::string version;
+            std::getline(in, version);
+            if (!version.empty() && version.back() == '\r') version.pop_back();
+            if (version.empty() || version.find_first_not_of("0123456789.") != std::string::npos)
+                return {};
+            return version;
         }
 
         uint64_t folderSize(const fs::path &dir)
@@ -262,7 +255,7 @@ namespace inst
                 out.recorded = false;
             }
         }
-        if (out.present && out.version.empty()) out.version = versionOfLauncher(dir / launcherName());
+        if (out.present && out.version.empty()) out.version = packagedVersion(dir);
         return out;
     }
 

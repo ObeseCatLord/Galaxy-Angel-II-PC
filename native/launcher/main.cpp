@@ -229,6 +229,7 @@ namespace
                 {
                     m_status = std::string("Could not start ") + start->title + ": " + error.what();
                 }
+                m_settings = Settings::load(settingsFile(m_library));
             }
         }
 
@@ -946,6 +947,22 @@ namespace
                      "          ga2 --data-dir /games/ga2-data \"Galaxy Angel II - Zettai Ryouiki no Tobira (Japan).iso\"\n";
     }
 
+    // Keep any existing portable files. In particular, leave links alone when
+    // matching legacy directories, so staging cannot copy through them.
+    void mergeLegacyData(const std::filesystem::path &source, const std::filesystem::path &dest)
+    {
+        namespace fs = std::filesystem;
+        for (const auto &entry : fs::directory_iterator(source))
+        {
+            const auto target = dest / entry.path().filename();
+            const auto type = fs::symlink_status(target).type();
+            if (type == fs::file_type::not_found)
+                fs::copy(entry.path(), target, fs::copy_options::recursive | fs::copy_options::copy_symlinks);
+            else if (type == fs::file_type::directory && fs::is_directory(entry.symlink_status()))
+                mergeLegacyData(entry.path(), target);
+        }
+    }
+
     // --copy-data-here: the old per-user folder, copied whole (nothing is moved or deleted).
     bool copyLegacyData(std::filesystem::path &dataDir)
     {
@@ -960,14 +977,52 @@ namespace
             std::cerr << portable.string() << " already holds data; nothing was copied\n";
             return false;
         }
-        std::error_code error;
-        std::filesystem::create_directories(portable, error);
-        std::filesystem::copy(legacy, portable, std::filesystem::copy_options::recursive | std::filesystem::copy_options::skip_existing, error);
-        if (error)
+        namespace fs = std::filesystem;
+        const auto work = portable.parent_path() / ".ga2-data-migration";
+        const auto staged = work / "staged", previous = work / "previous";
+        bool ownsWork = false, keepWork = false;
+        try
         {
-            std::cerr << "copying " << legacy.string() << " to " << portable.string() << " failed: " << error.message() << "\n";
+            ownsWork = fs::create_directory(work);
+            if (!ownsWork)
+                throw std::runtime_error("a migration is already in progress or has recovery files in " + work.string());
+            if (fs::is_symlink(portable))
+                throw std::runtime_error("the portable data folder is a symbolic link");
+            const bool hadPortable = fs::exists(portable);
+            const auto recursive = fs::copy_options::recursive;
+            if (hadPortable)
+                fs::copy(portable, staged, recursive | fs::copy_options::copy_symlinks);
+            else
+                fs::create_directory(staged);
+            mergeLegacyData(legacy, staged);
+
+            if (hadPortable)
+                fs::rename(portable, previous);
+            try
+            {
+                fs::rename(staged, portable);
+            }
+            catch (...)
+            {
+                if (hadPortable)
+                {
+                    std::error_code restoreError;
+                    fs::rename(previous, portable, restoreError);
+                    if (restoreError) keepWork = true;
+                }
+                throw;
+            }
+        }
+        catch (const std::exception &error)
+        {
+            std::error_code ignored;
+            if (ownsWork && !keepWork) fs::remove_all(work, ignored);
+            std::cerr << "copying " << legacy.string() << " to " << portable.string() << " failed: " << error.what() << "\n";
+            if (keepWork) std::cerr << "The previous portable folder is in " << previous.string() << "\n";
             return false;
         }
+        std::error_code ignored;
+        fs::remove_all(work, ignored);
         std::cout << "copied " << legacy.string() << " to " << portable.string() << "; it is used from now on (the old folder can be deleted)\n";
         dataDir = portable;
         return true;

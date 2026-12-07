@@ -171,7 +171,7 @@ python3 tools/ga2.py build
 python3 tools/package.py private/build/ga2-runtime dist
 ```
 
-`dist/` then holds the same folder as a release. A full build takes about
+Use a new or empty output directory. `dist/` then holds the same folder as a release. A full build takes about
 an hour on 16 cores.
 
 The [CI workflow](.github/workflows/ci.yml) builds and tests the recompiler,

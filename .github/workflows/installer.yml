@@ -16,6 +16,9 @@ on:
       tag:
         type: string
         required: true
+      use_build_artifacts:
+        type: boolean
+        default: false
 
 jobs:
   linux:
@@ -78,13 +81,25 @@ jobs:
           pattern: installer-*
           path: installers
           merge-multiple: true
+      - uses: actions/download-artifact@v4
+        if: inputs.use_build_artifacts
+        with:
+          pattern: '{linux-*,windows-x86_64}'
+          path: assets
+          merge-multiple: true
       - name: Add to the release
         run: |
-          mkdir assets
-          gh release download "$TAG" --repo "${{ github.repository }}" -D assets -p "galaxy-angel-2-pc-$TAG-*"
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Invalid release tag."
+            exit 1
+          fi
+          if [[ ! -d assets ]]; then
+            gh release download "$TAG" --repo "$GITHUB_REPOSITORY" -D assets -p "galaxy-angel-2-pc-$TAG-*"
+          fi
           gh release view "$TAG" --repo "${{ github.repository }}" --json body -q .body > notes.md
           date="$(gh release view "$TAG" --repo "${{ github.repository }}" --json createdAt -q .createdAt | cut -c1-10)"
-          python3 tools/ci/add_installer.py assets installers
+          python3 tools/ci/add_installer.py assets installers --tag "$TAG"
           (cd assets && sha256sum galaxy-angel-2-pc-* > SHA256SUMS.txt && cat SHA256SUMS.txt)
           python3 tools/release_manifest.py assets --tag "$TAG" --repo "${{ github.repository }}" --notes notes.md --date "$date"
-          gh release upload "$TAG" assets/* --clobber --repo "${{ github.repository }}"
+          gh release upload "$TAG" assets/galaxy-angel-2-pc-* assets/SHA256SUMS.txt --clobber --repo "$GITHUB_REPOSITORY"
+          gh release upload "$TAG" assets/ga2-manifest.json --clobber --repo "$GITHUB_REPOSITORY"

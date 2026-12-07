@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.12.2
+
+- Changes made in the in-game F2 settings menu carry back to the launcher and
+  persist when you close it or start another game.
+- Copying older saves and settings into a portable installation switches to the
+  new data folder only after the copy succeeds.
+- The installer reads version information without running the launcher from the
+  selected folder. Its command line rejects conflicting actions, including
+  uninstall combined with check or update.
+- The emulated I/O processor can allocate the largest reported free block in
+  both allocation modes.
+- Release builds verify the source tag and require all three platforms before
+  attaching downloads. The packaging tool uses a new or empty output directory.
+
 ## 0.12.1
 
 - Sound effects: the games' sound effects (menu cursor and confirm sounds, battle

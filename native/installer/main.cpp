@@ -899,13 +899,18 @@ namespace
                     inst::installerVersion(), inst::platformId(), inst::pathUtf8(inst::defaultInstallDir()).c_str());
     }
 
-    int headless(const path &dir, bool check, bool update, bool force, bool remove, bool shortcuts)
+    int headless(const path &dir, bool check, bool force, bool remove, bool yes, bool shortcuts)
     {
         inst::Progress progress;
         try
         {
             if (remove)
             {
+                if (!yes)
+                {
+                    std::fprintf(stderr, "headless uninstall requires --yes\n");
+                    return 2;
+                }
                 inst::uninstall(dir, progress);
                 std::printf("removed Galaxy Angel II PC from %s; saves and settings stay in %s\n", inst::pathUtf8(dir).c_str(),
                             inst::pathUtf8(inst::dataDir(dir)).c_str());
@@ -1005,7 +1010,7 @@ int main(int argc, char **argv)
         const std::string &a = args[i];
         if (a == "--check") check = true;
         else if (a == "--update") update = true;
-        else if (a == "--install") update = force = true;
+        else if (a == "--install") force = true;
         else if (a == "--uninstall") remove = true;
         else if (a == "--yes" || a == "-y") yes = true;
         else if (a == "--no-shortcuts") shortcuts = false;
@@ -1018,7 +1023,7 @@ int main(int argc, char **argv)
             return 2;
         }
     }
-    const bool console = help || version || check || update || (remove && yes);
+    const bool console = help || version || check || update || force || (remove && yes);
 #ifdef _WIN32
     if (console && AttachConsole(static_cast<unsigned long>(-1))) // the console the command was typed in
     {
@@ -1026,6 +1031,11 @@ int main(int argc, char **argv)
         std::freopen("CONOUT$", "w", stderr);
     }
 #endif
+    if (int(check) + int(update) + int(force) + int(remove) > 1)
+    {
+        std::fprintf(stderr, "choose one of --check, --update, --install, or --uninstall\n");
+        return 2;
+    }
     if (help)
     {
         usage();
@@ -1038,7 +1048,7 @@ int main(int argc, char **argv)
     }
     inst::cleanupAfterSelfUpdate();
     const path target = dir ? *dir : inst::defaultInstallDir();
-    if (console) return headless(target, check, update, force, remove, shortcuts);
+    if (console) return headless(target, check, force, remove, yes, shortcuts);
 
 #ifdef _WIN32
     if (const std::string lang = inst::getEnv("GA2_LANG"); lang == "ja") g_lang = Lang::Ja;

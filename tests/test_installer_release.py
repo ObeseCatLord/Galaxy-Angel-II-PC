@@ -24,6 +24,7 @@ def load(name, path):
 
 release_manifest = load("release_manifest", "tools/release_manifest.py")
 add_installer = load("add_installer", "tools/ci/add_installer.py")
+package = load("package", "tools/package.py")
 
 
 def make_tar_xz(path, folder, files):
@@ -76,6 +77,22 @@ class ReleaseManifestTest(unittest.TestCase):
 
 
 class AddInstallerTest(unittest.TestCase):
+    def test_release_build_requires_all_platforms_before_repacking(self):
+        with tempfile.TemporaryDirectory() as temp:
+            assets, builds = Path(temp) / "assets", Path(temp) / "builds"
+            assets.mkdir()
+            builds.mkdir()
+            folder = "galaxy-angel-2-pc-v1.0.0-linux-x86_64"
+            archive = assets / f"{folder}.tar.xz"
+            make_tar_xz(archive, folder, {"ga2": b"launcher"})
+            original = archive.read_bytes()
+            (builds / "galaxy-angel-2-pc-installer-linux-x86_64").write_bytes(b"installer")
+            sys.argv = ["add_installer.py", str(assets), str(builds), "--tag", "v1.0.0"]
+            with self.assertRaisesRegex(SystemExit, "missing release assets.*linux-arm64"):
+                add_installer.main()
+            self.assertEqual(archive.read_bytes(), original)
+            self.assertEqual(list(assets.iterdir()), [archive])
+
     def test_adds_and_replaces(self):
         with tempfile.TemporaryDirectory() as temp:
             assets, builds = Path(temp) / "assets", Path(temp) / "builds"
@@ -100,6 +117,42 @@ class AddInstallerTest(unittest.TestCase):
                 self.assertEqual(sorted(z.namelist()), sorted([f"{zip_folder}/ga2.exe", f"{zip_folder}/README.md", f"{zip_folder}/ga2-installer.exe"]))
                 self.assertEqual(z.read(f"{zip_folder}/ga2-installer.exe"), b"second-windows")
             self.assertEqual((assets / "galaxy-angel-2-pc-installer-linux-x86_64").read_bytes(), b"second-linux")
+
+
+class PackageTest(unittest.TestCase):
+    def test_packaging_preserves_existing_output_and_stages_failures(self):
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as temp:
+            build, out = Path(temp) / "build", Path(temp) / "dist"
+            bin_dir = build / "ga2" / "bin"
+            bin_dir.mkdir(parents=True)
+            out.mkdir()
+            save = out / "save"
+            save.write_bytes(b"keep")
+            with self.assertRaisesRegex(ValueError, "missing from the build"):
+                package.package(build, out)
+            self.assertEqual(save.read_bytes(), b"keep")
+            for name in ("ga2", *package.ENGINES):
+                (bin_dir / name).write_bytes(b"binary")
+            lib_dir = build / "ps2xRuntime"
+            lib_dir.mkdir()
+            (lib_dir / "libps2_runtime.so").write_bytes(b"runtime")
+            with self.assertRaisesRegex(ValueError, "output is already in use"):
+                package.package(build, out)
+            self.assertEqual(save.read_bytes(), b"keep")
+
+            empty = Path(temp) / "empty"
+            empty.mkdir()
+            with patch.dict(package.os.environ, {"GA2_PACKAGE_MODS": str(Path(temp) / "missing-mod")}):
+                with self.assertRaises(FileNotFoundError):
+                    package.package(build, empty)
+            self.assertEqual(list(empty.iterdir()), [])
+            self.assertEqual(list(Path(temp).glob(".ga2-package-*")), [])
+            with patch.dict(package.os.environ, {"GA2_PACKAGE_MODS": ""}):
+                self.assertFalse(package.package(build, empty))
+            self.assertEqual((empty / "VERSION").read_bytes(), (ROOT / "VERSION").read_bytes())
+            self.assertEqual((empty / "ga2").read_bytes(), b"binary")
 
 
 if __name__ == "__main__":
