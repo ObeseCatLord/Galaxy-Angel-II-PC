@@ -130,15 +130,20 @@ namespace
     // projector's: c = (X, 0, Z, 1) M, screen = c.xy / c.w - 2048 + (320, 240).
     constexpr float kOriginX = 2048.0f - 320.0f, kOriginY = 2048.0f - 240.0f;
 
-    bool projectGround(const float M[16], float X, float Z, float &sx, float &sy)
+    bool projectPoint(const float M[16], float X, float Y, float Z, float &sx, float &sy)
     {
-        const float cx = X * M[0] + Z * M[8] + M[12], cy = X * M[1] + Z * M[9] + M[13];
-        const float cw = X * M[3] + Z * M[11] + M[15];
+        const float cx = X * M[0] + Y * M[4] + Z * M[8] + M[12], cy = X * M[1] + Y * M[5] + Z * M[9] + M[13];
+        const float cw = X * M[3] + Y * M[7] + Z * M[11] + M[15];
         if (!(cw > 1e-6f))
             return false;
         sx = cx / cw - kOriginX;
         sy = cy / cw - kOriginY;
         return true;
+    }
+
+    bool projectGround(const float M[16], float X, float Z, float &sx, float &sy)
+    {
+        return projectPoint(M, X, 0.0f, Z, sx, sy);
     }
 
     // The map point (y = 0) that projects to (sx, sy): two linear equations,
@@ -252,6 +257,14 @@ namespace
         float gx = 0.0f, gy = 0.0f; // the mouse pointer in the 2D layer's 640 x 480 space
         uint32_t unit = 0;          // the unit under the pointer (0: none)
     } g_pick;
+
+    // Keep the target under a press even if the mouse moves while the game's
+    // pad is carrying out the queued presses for a selection or order.
+    struct TacticalClickTarget
+    {
+        uint32_t mapview = 0;
+        Pick pick;
+    } g_tacticalClick;
 
     const bool g_debug = [] {
         const char *v = std::getenv("GA2_BATTLEPTR_DEBUG");
@@ -579,7 +592,7 @@ namespace
 
     bool tableWanted()
     {
-        if (std::strcmp(ga2_settings::value(ga2_options::VrBattleSelect), "laser") == 0)
+        if (ga2_settings::detailedBattle() || std::strcmp(ga2_settings::value(ga2_options::VrBattleSelect), "laser") == 0)
             return false;
         const ga2_battletable::Pose pose = tablePose();
         const int64_t now = nowNanos();
@@ -1121,6 +1134,86 @@ namespace
     // The unit the pointer is on (0: none) and the map point under it, for the
     // source in use; false leaves the update to the originals.
     template <size_t I>
+    Pick pickMouse(uint8_t *ram, uint32_t mapview, uint32_t mgr, uint32_t last, float gx, float gy)
+    {
+        const Disc &D = kDiscs[I];
+        // Everything below in the 2D layer's 640 x 480 space: the icons were
+        // projected in the (hor+ widened) frame, which the squeeze shows at
+        // 1/k width, so their x is expanded by k like the pointer's.
+        const float k = ga2_activity::wideFrame() ? ga2_activity::horPlus.load() : 1.0f;
+        float matrix[16];
+        std::memcpy(matrix, ram + ((mgr + D.matrix) & 0x1FFFFFFu), sizeof(matrix));
+        const bool detailed = ga2_settings::detailedBattle();
+        uint32_t best = 0;
+        float bestD = 2304.0f;
+        for (uint32_t i = 0; i <= last; ++i)
+        {
+            const uint32_t unit = unitAt<I>(ram, mgr, i);
+            if (!usable<I>(ram, unit))
+                continue;
+            // The icon is drawn by the 2D layer: in a wide frame at the position
+            // the hor+ anchor rules give it (an icon near an edge keeps its
+            // distance from that edge), which is what the player points at.
+            const float drawnX = ga2_hud::markerX(flt(ram, unit + D.sx), kIconHalfWidth);
+            const float ux = 320.0f + (drawnX - 320.0f) * k, uy = flt(ram, unit + D.sx + 4);
+            float d = (ux - gx) * (ux - gx) + (uy - gy) * (uy - gy);
+            if (detailed)
+            {
+                float x, y;
+                if (projectPoint(matrix, flt(ram, unit + D.pos) * 0.001f, flt(ram, unit + D.pos + 4) * 0.001f,
+                                 flt(ram, unit + D.pos + 8) * 0.001f, x, y))
+                {
+                    const float dx = 320.0f + (x - 320.0f) * k - gx, dy = y - gy;
+                    d = std::min(d, dx * dx + dy * dy);
+                }
+            }
+            if (d < bestD)
+            {
+                bestD = d;
+                best = unit;
+            }
+        }
+        float X = 0.0f, Z = 0.0f;
+        const float rawX = 320.0f + (gx - 320.0f) / k;
+        const bool onGround = unprojectGround(matrix, rawX, gy, X, Z);
+        if (g_debug)
+        {
+            static int64_t shown = 0;
+            if (nowNanos() - shown > 1'000'000'000)
+            {
+                shown = nowNanos();
+                float bx = 0, by = 0, rx = 0, ry = 0;
+                if (best)
+                {
+                    bx = flt(ram, best + D.sx);
+                    by = flt(ram, best + D.sx + 4);
+                    projectGround(matrix, flt(ram, best + D.pos) * 0.001f, flt(ram, best + D.pos + 8) * 0.001f, rx, ry);
+                }
+                float px = 0, py = 0;
+                if (onGround)
+                    projectGround(matrix, X, Z, px, py);
+                std::fprintf(stderr, "[battleptr] t=%.1f map view: sub-state %u (next %u), unit %06x, target %06x, camera focus %06x\n",
+                             sinceStart(), word(ram, mapview + 8), word(ram, mapview + 0xc), word(ram, mapview + 0x28),
+                             word(ram, mapview + 0x2c), word(ram, mapview + 0x20));
+                std::fprintf(stderr,
+                             "[battleptr] t=%.1f mouse game=(%.1f,%.1f) k=%.3f raw=(%.1f,%.1f) ground=%d (%.3f, %.3f) reproj=(%.1f,%.1f) "
+                             "best=%06x icon=(%.1f,%.1f) reproj(unit)=(%.1f,%.1f)\n",
+                             sinceStart(), gx, gy, k, rawX, gy, onGround, X, Z, px, py, best, bx, by, rx, ry);
+                if (std::getenv("GA2_BATTLEPTR_DEBUG")[0] == '2')
+                    for (uint32_t i = 0; i <= last; ++i)
+                    {
+                        const uint32_t unit = unitAt<I>(ram, mgr, i);
+                        if (usable<I>(ram, unit))
+                            std::fprintf(stderr, "[battleptr] t=%.1f   unit %06x slot %u icon (%.1f, %.1f) drawn x %.1f\n", sinceStart(), unit, i,
+                                         flt(ram, unit + D.sx), flt(ram, unit + D.sx + 4),
+                                         ga2_hud::markerX(flt(ram, unit + D.sx), kIconHalfWidth));
+                    }
+            }
+        }
+        return Pick{Source::Mouse, onGround, X, Z, gx, gy, best};
+    }
+
+    template <size_t I>
     bool pointerPick(uint8_t *ram, uint32_t mapview, uint32_t &best)
     {
         const Disc &D = kDiscs[I];
@@ -1131,6 +1224,12 @@ namespace
         if (D.countField && int32_t(last) < 0)
             return false;
         best = 0;
+        if (g_tacticalClick.mapview == mapview && ps2_mouse::battlePulsesPending() > 0)
+        {
+            g_pick = g_tacticalClick.pick;
+            best = g_pick.unit;
+            return true;
+        }
         if (tableWanted())
             return tablePick<I>(ram, mapview, mgr, last, best);
         ga2_hud::captureAreas(false);
@@ -1168,68 +1267,8 @@ namespace
             g_pick = Pick{};
             return false;
         }
-        // Everything below in the 2D layer's 640 x 480 space: the icons were
-        // projected in the (hor+ widened) frame, which the squeeze shows at
-        // 1/k width, so their x is expanded by k like the pointer's.
-        const float k = ga2_activity::wideFrame() ? ga2_activity::horPlus.load() : 1.0f;
-        float matrix[16];
-        std::memcpy(matrix, ram + ((mgr + D.matrix) & 0x1FFFFFFu), sizeof(matrix));
-        float bestD = 2304.0f;
-        for (uint32_t i = 0; i <= last; ++i)
-        {
-            const uint32_t unit = unitAt<I>(ram, mgr, i);
-            if (!usable<I>(ram, unit))
-                continue;
-            // The icon is drawn by the 2D layer: in a wide frame at the position
-            // the hor+ anchor rules give it (an icon near an edge keeps its
-            // distance from that edge), which is what the player points at.
-            const float drawnX = ga2_hud::markerX(flt(ram, unit + D.sx), kIconHalfWidth);
-            const float ux = 320.0f + (drawnX - 320.0f) * k, uy = flt(ram, unit + D.sx + 4);
-            const float d = (ux - gx) * (ux - gx) + (uy - gy) * (uy - gy);
-            if (d < bestD)
-            {
-                bestD = d;
-                best = unit;
-            }
-        }
-        float X = 0.0f, Z = 0.0f;
-        const float rawX = 320.0f + (gx - 320.0f) / k;
-        const bool onGround = unprojectGround(matrix, rawX, gy, X, Z);
-        g_pick = Pick{Source::Mouse, onGround, X, Z, gx, gy, best};
-        if (g_debug)
-        {
-            static int64_t shown = 0;
-            if (nowNanos() - shown > 1'000'000'000)
-            {
-                shown = nowNanos();
-                float bx = 0, by = 0, rx = 0, ry = 0;
-                if (best)
-                {
-                    bx = flt(ram, best + D.sx);
-                    by = flt(ram, best + D.sx + 4);
-                    projectGround(matrix, flt(ram, best + D.pos) * 0.001f, flt(ram, best + D.pos + 8) * 0.001f, rx, ry);
-                }
-                float px = 0, py = 0;
-                if (onGround)
-                    projectGround(matrix, X, Z, px, py);
-                std::fprintf(stderr, "[battleptr] t=%.1f map view: sub-state %u (next %u), unit %06x, target %06x, camera focus %06x\n",
-                             sinceStart(), word(ram, mapview + 8), word(ram, mapview + 0xc), word(ram, mapview + 0x28),
-                             word(ram, mapview + 0x2c), word(ram, mapview + 0x20));
-                std::fprintf(stderr,
-                             "[battleptr] t=%.1f mouse game=(%.1f,%.1f) k=%.3f raw=(%.1f,%.1f) ground=%d (%.3f, %.3f) reproj=(%.1f,%.1f) "
-                             "best=%06x icon=(%.1f,%.1f) reproj(unit)=(%.1f,%.1f)\n",
-                             sinceStart(), gx, gy, k, rawX, gy, onGround, X, Z, px, py, best, bx, by, rx, ry);
-                if (std::getenv("GA2_BATTLEPTR_DEBUG")[0] == '2')
-                    for (uint32_t i = 0; i <= last; ++i)
-                    {
-                        const uint32_t unit = unitAt<I>(ram, mgr, i);
-                        if (usable<I>(ram, unit))
-                            std::fprintf(stderr, "[battleptr] t=%.1f   unit %06x slot %u icon (%.1f, %.1f) drawn x %.1f\n", sinceStart(), unit, i,
-                                         flt(ram, unit + D.sx), flt(ram, unit + D.sx + 4),
-                                         ga2_hud::markerX(flt(ram, unit + D.sx), kIconHalfWidth));
-                    }
-            }
-        }
+        g_pick = pickMouse<I>(ram, mapview, mgr, last, gx, gy);
+        best = g_pick.unit;
         return true;
     }
 
@@ -1494,6 +1533,67 @@ namespace
         float zoomSteps = 0.0f;
     } g_unitCam;
 
+    template <size_t I>
+    void tacticalClick(uint8_t *ram, uint32_t mapview, uint32_t mgr, const ps2_mouse::BattleState &state,
+                       const ps2_mouse::BattleEvents &event)
+    {
+        using ps2_mouse::TacticalClick;
+        if (!g_tacticalClick.mapview && event.tacticalClick == TacticalClick::None)
+            return;
+        if (ps2_mouse::battlePulsesPending())
+            return;
+        g_tacticalClick = {};
+        if (state.modal || event.tacticalClick == TacticalClick::None)
+            return;
+
+        const uint32_t sub = word(ram, mapview + 8);
+        if (sub > 2)
+            return;
+        const Disc &disc = kDiscs[I];
+        const uint32_t last = disc.countField ? word(ram, mgr + disc.countField) : 0x4fu;
+        if (last >= 0x64)
+            return;
+        const Pick pick = pickMouse<I>(ram, mapview, mgr, last, event.clickX, event.clickY * (480.0f / 448.0f));
+        const uint32_t selected = sub == 1 ? word(ram, mapview + 0x28) : 0;
+        const Ids ids = idsFor(disc.shifted);
+        const auto &buttons = state.buttons;
+        const bool confirm = buttons.circle && gateOpen<I>(ram, mgr, ids.circle);
+        const bool cancel = buttons.cross && gateOpen<I>(ram, mgr, ids.cross);
+
+        if (event.tacticalClick == TacticalClick::Select)
+        {
+            const uint32_t type = pick.unit ? word(ram, pick.unit + kUnitType) : 0;
+            if (selected && selected == pick.unit)
+                return;
+            if (sub != 0 && !cancel)
+                return;
+            if (sub != 0)
+                ps2_mouse::battlePulse(buttons.cross);
+            if (pick.unit && (type < 10 || type >= 50) && confirm)
+                ps2_mouse::battlePulse(buttons.circle);
+        }
+        else
+        {
+            if (!confirm || (!pick.ground && !pick.unit))
+                return;
+            if (event.tacticalClick == TacticalClick::OrderAll && sub != 2)
+            {
+                if (!buttons.square || !gateOpen<I>(ram, mgr, ids.square) || (sub == 1 && !cancel))
+                    return;
+                if (sub == 1)
+                    ps2_mouse::battlePulse(buttons.cross);
+                ps2_mouse::battlePulse(buttons.square);
+            }
+            else if (sub == 0)
+                return;
+            ps2_mouse::battlePulse(buttons.circle);
+        }
+        g_tacticalClick = {mapview, pick};
+        if (g_debug)
+            std::fprintf(stderr, "[battleptr] RTS click %u on unit %06x, ground %d (%.3f, %.3f)\n",
+                         unsigned(event.tacticalClick), pick.unit, pick.ground, pick.X, pick.Z);
+    }
+
     // The tactical map's frame: tell the mouse the view and the game's buttons,
     // take what the mouse did.
     template <size_t I>
@@ -1504,6 +1604,8 @@ namespace
         const uint32_t mgrNow = word(ram, kDiscs[I].mgrGlobal);
         if (mapview && mgrNow && word(ram, mapview + 4) == 0 && currentMode<I>(ram, mgrNow) == 0)
         {
+            if (ga2_settings::detailedBattle())
+                ga2_vrpointer::setScene(ga2_vrpointer::Scene::TacticalMap);
             ps2_mouse::BattleState st;
             st.view = ps2_mouse::BattleView::Map;
             st.buttons = battleButtons<I>(ram);
@@ -1512,6 +1614,7 @@ namespace
                 st.modal = menuUp<I>(ram, mgr);
             ps2_mouse::setBattleState(st);
             const ps2_mouse::BattleEvents ev = ps2_mouse::takeBattleEvents();
+            tacticalClick<I>(ram, mapview, mgrNow, st, ev);
             if (g_debug)
             {
                 static int64_t shown = 0;
@@ -1748,7 +1851,9 @@ namespace
                 const float dt = std::clamp(ctx->f[12], 0.001f, 0.1f);
                 const float step = g_map.zoomSteps * (1.0f - std::exp(-dt * 14.0f));
                 g_map.zoomSteps -= step;
-                const float ratio = std::pow(0.8f, step); // < 1: closer to the ground
+                float ratio = std::pow(0.8f, step); // < 1: closer to the ground
+                if (ga2_settings::detailedBattle() && camY < 0.0f)
+                    ratio = std::min(-2.0f, ratio * camY) / camY;
                 camY *= ratio;
                 // Keep the point under the pointer where it is on the screen.
                 if (g_pick.source == Source::Mouse && g_pick.ground)

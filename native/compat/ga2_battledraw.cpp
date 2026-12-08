@@ -28,8 +28,10 @@
 #include "ps2_runtime_macros.h"
 #include "runtime/ga2_activity.h"
 #include "ga2_tablemode.h"
+#include "ga2_tactical_detail.h"
 #include "runtime/ga2_framepace.h"
 #include "runtime/ga2_native3d.h"
+#include "runtime/ga2_settings.h"
 
 #include <atomic>
 #include <chrono>
@@ -343,7 +345,7 @@ namespace
         // The VR table shows the map, or the desktop renderer draws it: the map's 3D (the map model's grid and solids,
         // the backdrop) is theirs to draw. The mesh draw only builds packets (it writes nothing back to the game's
         // objects): return as it would.
-        const bool mapView = g_nativeMap && viewMode<I>(ram) == 0;
+        const bool mapView = g_nativeMap && !ga2_settings::detailedBattle() && viewMode<I>(ram) == 0;
         const bool desktop = mapView && ga2_native3d::ready(ga2_native3d::Scene::BattleMap);
         // Published in every map-view frame (before the renderer is ready too: it identifies the stage from the units).
         if (mapView && !ga2_tablemode::active() && g_publishedFlip != ga2_framepace::flips())
@@ -445,6 +447,8 @@ namespace
     void bind(PS2Runtime &runtime)
     {
         const Disc &d = kDiscs[I];
+        if (ga2_settings::detailedBattle() && !ga2_tactical_detail::bind(runtime, I))
+            std::fprintf(stderr, "[detailed battle] render hooks unavailable for %s\n", d.disc);
         if (const char *v = std::getenv("GA2_RENDER_TRACE"); v && *v)
         {
             std::stringstream list(v);

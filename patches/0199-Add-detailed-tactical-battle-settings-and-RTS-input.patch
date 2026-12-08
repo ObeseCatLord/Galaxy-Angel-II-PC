@@ -1,0 +1,265 @@
+From 251a3d8ffa805bc35bdf50787353f6abd3538fc1 Mon Sep 17 00:00:00 2001
+From: ObeseCatLord <6099645+ObeseCatLord@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 23:26:49 -0600
+Subject: [PATCH] Add detailed tactical battle settings and RTS input
+
+---
+ ps2xRuntime/include/runtime/ga2_options.h  |  9 +++++
+ ps2xRuntime/include/runtime/ga2_settings.h |  1 +
+ ps2xRuntime/src/lib/ga2_vr.cpp             | 13 +++++--
+ ps2xRuntime/src/lib/ga2_vr_input.h         |  9 ++++-
+ ps2xRuntime/src/lib/ps2_mouse.cpp          | 41 +++++++++++++++++++---
+ ps2xRuntime/src/lib/ps2_mouse.h            |  3 ++
+ ps2xTest/src/ga2_vr_input_tests.cpp        | 17 +++++++++
+ 7 files changed, 84 insertions(+), 9 deletions(-)
+
+diff --git a/ps2xRuntime/include/runtime/ga2_options.h b/ps2xRuntime/include/runtime/ga2_options.h
+index fde80bd..7d67ac9 100644
+--- a/ps2xRuntime/include/runtime/ga2_options.h
++++ b/ps2xRuntime/include/runtime/ga2_options.h
+@@ -36,6 +36,8 @@ namespace ga2_options
+         Deband,
+         HdBattle,
+         BattleMap,
++        DetailedBattle,
++        TacticalMouse,
+         Movies,
+         MovieSubtitles,
+         BattleSubtitles,
+@@ -131,6 +133,13 @@ namespace ga2_options
+              "sky itself, about half the processor time, for high frame rates (close to the original, not identical). "
+              "The VR battle table always draws its own map.",
+              "GA2_BATTLE_MAP", Apply::Restart, {{"original", "Original"}, {"fast", "Fast (drawn by the PC)"}}},
++            {"detailed_battle", "Tactical battle view",
++             "Detailed fleet view shows animated ship models on the tactical map. In VR it uses the Surround view. "
++             "Inspired by the original Galaxy Angel PC games.",
++             "GA2_DETAILED_BATTLE", Apply::Restart, {{"0", "Standard"}, {"1", "Detailed fleet view"}}},
++            {"tactical_mouse", "Tactical mouse controls",
++             "RTS: left click selects, right click orders, middle drag pans. WASD pans the tactical camera.",
++             "GA2_TACTICAL_MOUSE", Apply::Live, {{"classic", "Standard"}, {"rts", "RTS"}}},
+             {"movies", "Movies",
+              "Native: the PC decodes and shows the movies itself (smooth on any PC, with subtitles where a pack has them). "
+              "Original: the emulated PS2 movie player.",
+diff --git a/ps2xRuntime/include/runtime/ga2_settings.h b/ps2xRuntime/include/runtime/ga2_settings.h
+index b9617e4..3e2a754 100644
+--- a/ps2xRuntime/include/runtime/ga2_settings.h
++++ b/ps2xRuntime/include/runtime/ga2_settings.h
+@@ -37,6 +37,7 @@ namespace ga2_settings
+     // The choice (and custom number) the game started with (what the engines read at their start).
+     int started(Key key);
+     int startedNumber(Key key);
++    inline bool detailedBattle() { return started(ga2_options::DetailedBattle) == 1; }
+ 
+     // Main thread: takes a new choice. Does not save (see save()); consumers pick it up by value() / generation().
+     // Choosing the custom choice from a preset starts from that preset's number.
+diff --git a/ps2xRuntime/src/lib/ga2_vr.cpp b/ps2xRuntime/src/lib/ga2_vr.cpp
+index d5cecd5..de4bf2d 100644
+--- a/ps2xRuntime/src/lib/ga2_vr.cpp
++++ b/ps2xRuntime/src/lib/ga2_vr.cpp
+@@ -4263,6 +4263,11 @@ void main()
+                 const float f = v && *v ? float(std::atof(v)) : 0.0f;
+                 return f > 0.0f ? f : 50.0f;
+             }();
++            // The tactical camera works in map units, not the much larger
++            // ship-camera coordinates. Keep stereo parallax and the aiming
++            // ray in the same map space when rendering the detailed fleet.
++            if (ga2_settings::detailedBattle() && ga2_vrpointer::scene() == ga2_vrpointer::Scene::TacticalMap)
++                return scale * 0.02f;
+             return scale * (g_battleHolo ? g_holoScale : 1.0f);
+         }
+ 
+@@ -4483,15 +4488,16 @@ void main()
+         float pointerX = 0, pointerY = 0;
+         bool pointerHit = false;
+         const ga2_vr_input::Inputs *script = scriptedInputs(ga2_activity::gameSeconds());
++        const bool detailedBattle = ga2_settings::detailedBattle();
+         float triggers[2] = {};
+         // The battle table (ga2_battletable.h): the game says when the tactical map is shown in table mode.
+         g_tableView.state = ga2_battletable::latest();
+-        g_tableView.active = g_tableView.state.active;
++        g_tableView.active = !detailedBattle && g_tableView.state.active;
+         if (g_tableView.active)
+             g_lastTable = g_tableView.state;
+         {
+             const ga2_vrpointer::Scene sc = ga2_vrpointer::scene();
+-            const bool battle = !g_tableView.active && std::strcmp(ga2_settings::value(ga2_options::VrBattleSelect), "hand") == 0 &&
++            const bool battle = !detailedBattle && !g_tableView.active && std::strcmp(ga2_settings::value(ga2_options::VrBattleSelect), "hand") == 0 &&
+                                 g_shipGl.lastActive >= 0.0 && GetTime() - g_shipGl.lastActive < 900.0;
+             // The unit camera on a screen in the table; the chase and cockpit views as a stereo hologram in its place.
+             g_battleView = battle && sc == ga2_vrpointer::Scene::UnitCamera;
+@@ -4635,7 +4641,7 @@ void main()
+             // The game's view fills the eyes: the hands show as their
+             // reticles with a short guide beam that fades out. On the battle map with "VR battle selection" Hand,
+             // the hand itself is the pointer (what it covers is picked): no beam there.
+-            const bool handSelect = ga2_vrpointer::scene() == ga2_vrpointer::Scene::TacticalMap &&
++            const bool handSelect = !detailedBattle && ga2_vrpointer::scene() == ga2_vrpointer::Scene::TacticalMap &&
+                                     std::strcmp(ga2_settings::value(ga2_options::VrBattleSelect), "hand") == 0;
+             for (Laser &l : lasers)
+                 if (l.visible)
+@@ -4665,6 +4671,7 @@ void main()
+             case ga2_vrpointer::Scene::UnitCamera: in.scene = ga2_vr_input::Scene::UnitCamera; break;
+             default: in.scene = stereo ? ga2_vr_input::Scene::Stereo : ga2_vr_input::Scene::Flat; break;
+             }
++            in.detailedBattle = detailedBattle;
+             if (g_tableView.active)
+             {
+                 in.scene = ga2_vr_input::Scene::TacticalTable;
+diff --git a/ps2xRuntime/src/lib/ga2_vr_input.h b/ps2xRuntime/src/lib/ga2_vr_input.h
+index 9726e41..05a3e18 100644
+--- a/ps2xRuntime/src/lib/ga2_vr_input.h
++++ b/ps2xRuntime/src/lib/ga2_vr_input.h
+@@ -78,6 +78,7 @@ namespace ga2_vr_input
+         bool facePadClick = false; // ... whose click presses Circle / Cross / Square / Triangle by direction
+         int activeHand = 1;     // the hand that pointed last (its trigger confirms)
+         Scene scene = Scene::Flat;
++        bool detailedBattle = false;
+         // TacticalTable: the game's presses (ga2_battletable::State pressCount / pressKind: 1 Circle, 2 Cross) and
+         // the state's serial (one per game frame), which paces them; whether both hands are holding still.
+         uint32_t tablePresses = 0;
+@@ -179,7 +180,13 @@ namespace ga2_vr_input
+             if (in.scene != Scene::UnitCamera)
+             {
+                 const float x = in.rightStick.x, y = in.rightStick.y;
+-                if (std::fabs(x) > std::fabs(y))
++                if (in.scene == Scene::TacticalMap && in.detailedBattle && std::fabs(y) > std::fabs(x))
++                {
++                    const float pressure = std::max(0.0f, (std::fabs(y) - 0.25f) / 0.75f);
++                    float &zoom = y > 0.0f ? r2 : r1;
++                    zoom = std::max(zoom, pressure);
++                }
++                else if (std::fabs(x) > std::fabs(y))
+                 {
+                     const float v = std::max(0.0f, (std::fabs(x) - 0.25f) / 0.75f);
+                     float &side = x < 0.0f ? l2 : r2;
+diff --git a/ps2xRuntime/src/lib/ps2_mouse.cpp b/ps2xRuntime/src/lib/ps2_mouse.cpp
+index 9c07bb0..fbe5021 100644
+--- a/ps2xRuntime/src/lib/ps2_mouse.cpp
++++ b/ps2xRuntime/src/lib/ps2_mouse.cpp
+@@ -263,6 +263,16 @@ namespace ps2_mouse
+             uint16_t held = 0;
+             bool dragging = false;
+             const double now = GetTime();
++            const bool rts = !g_external.active && ga2_settings::get(ga2_options::TacticalMouse) == 1;
++            auto recordClick = [&](TacticalClick action) {
++                float x, y;
++                if (!pointer(x, y))
++                    return;
++                std::lock_guard<std::mutex> lock(g_battleLock);
++                g_events.tacticalClick = action;
++                g_events.clickX = x;
++                g_events.clickY = y;
++            };
+ 
+             for (int i = 0; i < 5; ++i)
+             {
+@@ -295,7 +305,7 @@ namespace ps2_mouse
+                         if (started)
+                         {
+                             const float dx = mouse.x - g_lastLeftPos.x, dy = mouse.y - g_lastLeftPos.y;
+-                            if (t.ctrl)
++                            if (t.ctrl && !rts)
+                             {
+                                 pulse(square);
+                                 pulse(circle);
+@@ -313,19 +323,33 @@ namespace ps2_mouse
+                                 g_lastLeftPress = now;
+                                 g_lastLeftPos = mouse;
+                                 g_lastLeftOnUnit = st.pointerOnUnit;
++                                if (rts)
++                                    recordClick(TacticalClick::Select);
+                             }
+                         }
+-                        if (t.down && !t.suppressed)
++                        if (!rts && t.down && !t.suppressed)
+                             held |= circle;
+                     }
+                     else if (i == 1)
+                     {
+-                        dragging = dragging || (t.down && t.dragged);
++                        dragging = dragging || (!rts && t.down && t.dragged);
+                         if (released && !t.dragged)
+-                            pulse(t.ctrl ? r3 : cross);
++                        {
++                            if (rts)
++                                recordClick(t.ctrl ? TacticalClick::OrderAll : TacticalClick::Order);
++                            else
++                                pulse(t.ctrl ? r3 : cross);
++                        }
+                     }
+                     else if (i == 2)
+                     {
++                        if (rts)
++                        {
++                            dragging = dragging || (t.down && t.dragged && !t.ctrl);
++                            if (started && t.ctrl)
++                                pulse(start);
++                            break;
++                        }
+                         // Ctrl: pause. On a unit: its H-Weapon. Elsewhere held: the angel list (L2).
+                         if (started && (t.ctrl || st.pointerOnUnit))
+                         {
+@@ -402,8 +426,15 @@ namespace ps2_mouse
+                 }
+             }
+             // The picture's edge pans the map with the game's own D-pad scroll.
++            if (st.view == BattleView::Map && IsWindowFocused() && (rts || ga2_settings::detailedBattle()))
++            {
++                if (IsKeyDown(KEY_A) != IsKeyDown(KEY_D))
++                    held |= IsKeyDown(KEY_A) ? b.left : b.right;
++                if (IsKeyDown(KEY_W) != IsKeyDown(KEY_S))
++                    held |= IsKeyDown(KEY_W) ? b.up : b.down;
++            }
+             if (st.view == BattleView::Map && st.edgeScroll && g_edgeScrollEnabled && inWindow && !padHit && overGame &&
+-                IsWindowFocused() && GetTime() - g_lastMove < 6.0 && !g_track[1].down)
++                IsWindowFocused() && GetTime() - g_lastMove < 6.0 && !g_track[rts ? 2 : 1].down)
+             {
+                 const float band = std::clamp(g_game.width * 0.008f, 3.0f, 10.0f);
+                 if (debug && (mouse.x < g_game.x + band || mouse.x >= g_game.x + g_game.width - band || mouse.y < g_game.y + band ||
+diff --git a/ps2xRuntime/src/lib/ps2_mouse.h b/ps2xRuntime/src/lib/ps2_mouse.h
+index bee179e..0c50ad2 100644
+--- a/ps2xRuntime/src/lib/ps2_mouse.h
++++ b/ps2xRuntime/src/lib/ps2_mouse.h
+@@ -88,12 +88,15 @@ namespace ps2_mouse
+         bool edgeScroll = true;     // map: the picture's edge pans
+     };
+     void setBattleState(const BattleState &state);
++    enum class TacticalClick : uint8_t { None, Select, Order, OrderAll };
+     struct BattleEvents
+     {
+         bool dragging = false;     // right (map) or left/right (unit camera) button dragging now
+         int wheel = 0;             // notches since the last call, + = away from the user (zoom in)
+         bool doubleClick = false;  // a quick second left click on the unit the first one was on (its Circle was not sent)
+         bool listHeld = false;     // the middle button is held on empty map: L2 is down (the angel list is open)
++        TacticalClick tacticalClick = TacticalClick::None;
++        float clickX = 0.0f, clickY = 0.0f;
+     };
+     // A battle view is running without a menu, pause or balloon over it: the
+     // pointer belongs to the view (ps2_mouse_menus must not claim it from what
+diff --git a/ps2xTest/src/ga2_vr_input_tests.cpp b/ps2xTest/src/ga2_vr_input_tests.cpp
+index d46870f..48ff6b2 100644
+--- a/ps2xTest/src/ga2_vr_input_tests.cpp
++++ b/ps2xTest/src/ga2_vr_input_tests.cpp
+@@ -401,6 +401,23 @@ void register_ga2_vr_input_tests()
+             t.IsTrue(has(m.step(in, 1.0), kDown), "down");
+         });
+ 
++        tc.Run("detailed tactical view zooms with the right stick", [](TestCase &t) {
++            Mapper mapper;
++            Inputs in;
++            in.scene = Scene::TacticalMap;
++            in.rightStick.y = 1.0f;
++            const Output standard = mapper.step(in, 0.0);
++            t.IsTrue(none(standard, kR1 | kR2), "standard map keeps its existing controls");
++            in.detailedBattle = true;
++            const Output closer = mapper.step(in, 0.1);
++            t.IsTrue(has(closer, kR2) && none(closer, kR1) && closer.pressure[3] == 255, "up zooms in");
++            in.rightStick.y = -1.0f;
++            const Output farther = mapper.step(in, 0.2);
++            t.IsTrue(has(farther, kR1) && none(farther, kR2) && farther.pressure[1] == 255, "down zooms out");
++            in.scene = Scene::Cockpit;
++            t.IsTrue(none(mapper.step(in, 0.3), kR1 | kR2), "cockpit keeps its existing controls");
++        });
++
+         tc.Run("right stick: analog bytes, and sideways it is L2 / R2 with pressure", [](TestCase &t) {
+             Mapper m;
+             Inputs in = sceneInputs(Scene::Stereo);

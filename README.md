@@ -59,6 +59,14 @@ guide are in [docs/PLAYING.md](docs/PLAYING.md).
   speed.
 - Keyboard, gamepad and full mouse play, including battles. Button prompts
   match the device you're using.
+- **Detailed fleet view** is an optional tactical battle view inspired by the
+  original Galaxy Angel PC trilogy. It shows the live battle's animated ship
+  models while you pan, zoom, follow units, and give orders on desktop or in
+  VR. Choose **Options → Tactical battle view → Detailed fleet view**, then
+  start the game. **Standard** is the default. On desktop, pan with WASD and
+  choose **Tactical mouse controls → RTS** for left-click select and
+  right-click orders.
+  [Battle controls](docs/PLAYING.md#detailed-fleet-view)
 - Hold Ctrl to skip messages, Esc skips movies.
 - **English translation included:** choose English in Options > Language.
   Story, names, menus, battles and the translated pictures all switch.

@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.14.0
+
+- Added the optional **Detailed fleet view** for desktop and VR. It shows
+  Galaxy Angel II's animated ships on the tactical map with its usual
+  battles and orders. Standard remains the default. In VR, the detailed view
+  uses Surround, with the left stick to pan and the right stick to zoom.
+- Added the **RTS** tactical mouse preset with left-click selection,
+  right-click orders, and middle-drag panning. Use WASD to pan and the wheel
+  to zoom around the pointer.
+
 ## 0.13.0
 
 - VR hand input adds controller-free pointing, PS2 buttons, virtual sticks,

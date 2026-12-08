@@ -167,6 +167,28 @@ The whole game can be played with the mouse alone:
   the other menus follow the pointer like the rest of the game: point at an
   item and click.
 
+### Detailed fleet view
+
+Choose **Options → Tactical battle view → Detailed fleet view** and start
+the game. Open the tactical map with **R** on the keyboard or **L3** on
+a gamepad. Ships appear with their live 3D models and animations, with the
+same missions, units, and orders as the standard map.
+
+- On desktop, pan with **WASD**, right-drag, or move the pointer to an edge.
+  Scroll toward or away from the pointer, and double-click a unit to follow it.
+- Set **Tactical mouse controls** to **RTS** for left-click select,
+  right-click move, attack or support, and middle-drag pan. Ctrl + right-click
+  orders all angels. **X** cancels a selection, **V** activates the H-Weapon,
+  and **Left Shift** opens the angel list.
+- In VR, the detailed view uses **Surround**. Pan with the left stick, push
+  the right stick up or down to zoom, and point and trigger to select a ship
+  or give an order. The same stick and trigger actions are available from
+  the hand-tracking gestures.
+
+The cockpit, chase and special-weapon views remain available in battle.
+**Standard** is the default and uses your regular desktop or VR battle map
+settings. The choice takes effect the next time you start a game.
+
 ## Options (launcher: Options button or O; in a game: F2)
 
 Saved in `settings.ini` in the data folder. The launcher passes them to the
@@ -188,6 +210,8 @@ game when it starts it; the same options can also be changed while playing
 | Debanding | Low (default), High or Off: smooths the colour steps of the PS2's 16-bit gradients (backgrounds, CGs, nebula skies, fades) in 2D and 3D scenes; edges and text stay sharp |
 | HD battle graphics | On (default) or Off (original): at 2x and 4x the battle HUD is drawn sharp, whatever the 2D filter. Its flat-coloured pieces (the units' HP rings, stars, arrows, the clock's digits, enemy icons) are redrawn as clean shapes (rings and discs as true circles), the rest follows "Menus and HUD" (portraits with Anime4K), each the first time it is shown |
 | Battle map drawing | Original (default): the game draws the battle map's 3D as on the PS2. Fast: the PC draws the map's grid, play area, obstacles and sky itself (read from your disc) under the game's own 2D, about half the processor time, so the map holds high frame rates; close to the original but not identical. The VR battle table always draws its own map |
+| Tactical battle view | Standard (default), or Detailed fleet view for animated 3D ships on the tactical map. The detailed view uses the original map renderer on desktop and Surround in VR |
+| Tactical mouse controls | Standard (default), or RTS for left-click select, right-click order, and middle-drag pan |
 | Movies | Native (default): the PC decodes and shows the movies (smooth at full speed, subtitles possible). Original: the emulated PS2 movie player |
 | Movie subtitles | On (default) or Off: subtitles for the movies' spoken lines, from the language pack (the English pack has them; native movies only) |
 | Menus and HUD | Sharp pixels (default) or Anime4K: at 2x and 4x, how the menus, windows, place names, ornaments and the battle HUD's panels are enlarged. Sharp pixels keeps the original pixels, crisp and unsmoothed; Anime4K smooths them like the characters. Characters, portraits, backgrounds and event pictures are always upscaled with Anime4K (in 2D scenes with that filter) |

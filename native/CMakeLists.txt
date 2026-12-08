@@ -56,6 +56,7 @@ foreach(disc IN LISTS GA2_DISC_IDS)
                             "${CMAKE_CURRENT_LIST_DIR}/compat/ga2_framerate.cpp"
                             "${CMAKE_CURRENT_LIST_DIR}/compat/ga2_battlepointer.cpp"
                             "${CMAKE_CURRENT_LIST_DIR}/compat/ga2_battledraw.cpp"
+                            "${CMAKE_CURRENT_LIST_DIR}/compat/ga2_tactical_detail.cpp"
                             "${CMAKE_CURRENT_LIST_DIR}/compat/ga2_movie.cpp"
                             "${CMAKE_CURRENT_LIST_DIR}/compat/ga2_cheats.cpp"
                             "${CMAKE_CURRENT_LIST_DIR}/compat/ga2_text.cpp"
