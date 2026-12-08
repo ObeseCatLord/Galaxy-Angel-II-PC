@@ -171,8 +171,9 @@ The whole game can be played with the mouse alone:
 
 Choose **Options → Tactical battle view → Detailed fleet view** and start
 the game. Open the tactical map with **R** on the keyboard or **L3** on
-a gamepad. Ships appear with their live 3D models and animations, with the
-same missions, units, and orders as the standard map.
+a gamepad. Ships appear with their live 3D models and animations at their
+original size relative to the map. The view uses the same missions, orders,
+tactical markers, and effects as the standard map.
 
 - On desktop, pan with **WASD**, right-drag, or move the pointer to an edge.
   Scroll toward or away from the pointer, and double-click a unit to follow it.

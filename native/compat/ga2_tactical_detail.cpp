@@ -14,6 +14,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace ga2_tactical_detail
 {
@@ -45,23 +46,17 @@ namespace ga2_tactical_detail
         constexpr uint32_t kAlpha = 0xd4;
         constexpr uint32_t kMaxShipParts = 64;
         constexpr float kMapScale = 0.001f;
-        // Keep fighter silhouettes readable at normal tactical distances.
-        // Scale articulated parts about their unit's origin, so joints still
-        // line up and selecting the ship uses the original world position.
-        constexpr float kModelScale = 0.003f;
 
-        using Vec3 = std::array<float, 3>;
         using Matrix = std::array<float, 16>;
         struct RenderModel
         {
             uint32_t visible, alpha;
-            Vec3 origin;
         };
 
         const Disc *g_disc = nullptr;
         PS2Runtime::RecompiledFunction g_render, g_item, g_matrix, g_fence;
         std::unordered_map<uint32_t, RenderModel> g_models;
-        std::unordered_map<uint32_t, Vec3> g_matrices;
+        std::unordered_set<uint32_t> g_matrices;
         uint32_t g_scaled = 0;
         bool g_debug = false;
         bool g_reported = false;
@@ -87,11 +82,11 @@ namespace ga2_tactical_detail
 
         uint32_t word(const uint8_t *ram, uint32_t address) { return load<uint32_t>(ram, address); }
 
-        void rememberModel(uint8_t *ram, uint32_t model, const Vec3 &origin)
+        void rememberModel(uint8_t *ram, uint32_t model)
         {
             if (!readable(model, kAlpha + 4) || word(ram, model) != 0)
                 return;
-            const auto [it, fresh] = g_models.try_emplace(model, RenderModel{word(ram, model + kVisible), word(ram, model + kAlpha), origin});
+            const auto [it, fresh] = g_models.try_emplace(model, RenderModel{word(ram, model + kVisible), word(ram, model + kAlpha)});
             if (!fresh)
                 return;
             store(ram, model + kVisible, 1u);
@@ -106,7 +101,7 @@ namespace ga2_tactical_detail
                 !word(ram, unit + disc.alive) || load<int32_t>(ram, unit + disc.hp) <= 0 ||
                 !word(ram, unit + disc.shown))
                 return;
-            const auto origin = load<Vec3>(ram, unit + disc.position);
+            const auto origin = load<std::array<float, 3>>(ram, unit + disc.position);
             for (float coord : origin)
                 if (!std::isfinite(coord))
                     return;
@@ -114,7 +109,7 @@ namespace ga2_tactical_detail
             const uint32_t wrapper = word(ram, slot);
             if (wrapper == slot + 4)
             {
-                rememberModel(ram, word(ram, wrapper + 4), origin);
+                rememberModel(ram, word(ram, wrapper + 4));
                 return;
             }
             if (wrapper != slot + 0x2c)
@@ -126,7 +121,7 @@ namespace ga2_tactical_detail
             {
                 const uint32_t part = word(ram, at);
                 if (readable(part, disc.partShown + 4) && word(ram, part) == wrapper && word(ram, part + disc.partShown))
-                    rememberModel(ram, word(ram, part + 8), origin);
+                    rememberModel(ram, word(ram, part + 8));
             }
         }
 
@@ -171,13 +166,12 @@ namespace ga2_tactical_detail
             const uint32_t item = GPR_U32(ctx, 4);
             if (!g_models.empty() && readable(item, 0x28))
             {
-                const auto model = g_models.find(word(ram, item + 0x24));
-                if (model != g_models.end())
+                if (g_models.contains(word(ram, item + 0x24)))
                 {
                     const uint32_t atomic = word(ram, item + 0x20);
                     const uint32_t frame = readable(atomic, 0x14) ? word(ram, atomic + 0x10) : 0;
                     if (readable(frame, 0x70 + sizeof(Matrix)))
-                        g_matrices.insert_or_assign(frame + 0x70, model->second.origin);
+                        g_matrices.insert(frame + 0x70);
                 }
             }
             g_item(ram, ctx, runtime);
@@ -186,8 +180,7 @@ namespace ga2_tactical_detail
         void matrix(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
         {
             const uint32_t address = GPR_U32(ctx, 5);
-            const auto origin = g_matrices.find(address);
-            if (GPR_U32(ctx, 4) != 1 || origin == g_matrices.end())
+            if (GPR_U32(ctx, 4) != 1 || !g_matrices.contains(address))
             {
                 g_matrix(ram, ctx, runtime);
                 return;
@@ -195,13 +188,11 @@ namespace ga2_tactical_detail
 
             const auto original = load<Matrix>(ram, address);
             auto scaled = original;
-            for (std::size_t axis = 0; axis < 3; ++axis)
-            {
-                for (std::size_t row = 0; row < 3; ++row)
-                    scaled[row * 4 + axis] *= kModelScale;
-                const float centre = origin->second[axis];
-                scaled[12 + axis] = centre * kMapScale + (original[12 + axis] - centre) * kModelScale;
-            }
+            // Convert the basis and translation to map units together.
+            // This preserves ship size relative to distances on the map.
+            for (std::size_t row = 0; row < scaled.size(); row += 4)
+                for (std::size_t axis = 0; axis < 3; ++axis)
+                    scaled[row + axis] *= kMapScale;
             // This function copies the matrix to the game's render state
             // before it can reach a guest dispatch checkpoint.
             store(ram, address, scaled);
