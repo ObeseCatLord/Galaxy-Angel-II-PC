@@ -1,5 +1,56 @@
 # Changelog
 
+## 0.14.1
+
+A full review of the port's code, with these problems fixed.
+
+Games:
+
+- A rare fault in how the port resumed an interrupted game function could
+  corrupt the game's state. It is fixed, along with five places per disc
+  where one instruction was skipped at the end of a code block.
+- 3D effects that keep whole numbers in the graphics unit's registers no
+  longer lose them, which could misplace or drop pieces of a model.
+- The emulated sound processor keeps timer callbacks at their exact rate and
+  reads unaligned data correctly.
+- Movies stay in sync after a slow moment and no longer stop when their audio
+  runs out early.
+- A full disk while saving is reported to the game as a failed save.
+
+Picture:
+
+- Wide pictures and VR show both halves or both eyes from the same game
+  frame, so fast movement has no seam or wobble.
+- **Battle map drawing: Fast** works in widescreen, and the native and VR
+  battle maps recognise the battle from the data the game loads. They could
+  show another battle's ships before.
+- Texture packs no longer mix up two textures, or draw a normal texture as a
+  replaced one after a long session.
+- Menu and battle pictures keep their place in widescreen when the game
+  reuses their memory.
+
+VR:
+
+- When the headset disconnects or closes the app, the game goes on in the
+  window. The headset's own recentre is followed.
+- The battle table's controls no longer act on a unit from the battle before,
+  and the hand tutorial leaves the A and menu buttons to the game when it is
+  over.
+
+Launcher, installer and tools:
+
+- The keyboard works in the games while a gamepad is connected.
+- Settings and enabled mods are written whole or not at all, so a crash or a
+  full disk cannot empty them.
+- The launcher no longer checks a second image of a disc you already added at
+  every start, and a disc image on a missing drive no longer empties the
+  library.
+- Skybox pictures render on Windows systems that do not use UTF-8.
+- The installer can update twice in a row without a restart, and removes only
+  its own folder's shortcuts.
+- The language pack tools no longer build text that was removed from the
+  workbook, and leave your own files in the output folder alone.
+
 ## 0.14.0
 
 - Added the optional **Detailed fleet view** for desktop and VR. It shows

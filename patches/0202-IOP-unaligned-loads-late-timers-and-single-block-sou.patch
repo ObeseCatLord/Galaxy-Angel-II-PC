@@ -1,0 +1,173 @@
+From 543855e467c733cd0c56825b2fe8dc7588eb32a4 Mon Sep 17 00:00:00 2001
+From: ObeseCatLord <6099645+ObeseCatLord@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 02:53:43 -0600
+Subject: [PATCH 202/204] IOP unaligned loads, late timers and single-block
+ sound DMA
+
+Unaligned loads merge with the pending load, late hardware timers keep their rate, and automatic sound DMA transfers of a single block complete.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ ps2xIOP/spu2core/spu_device.cpp              |  4 ++
+ ps2xIOP/src/emulator/core/iop_cpu.cpp        |  6 ++-
+ ps2xIOP/src/emulator/imports/iop_timrman.cpp |  8 +++-
+ ps2xIOP/tests/iop_import_tests.cpp           | 50 +++++++++++++++++---
+ ps2xRuntime/src/lib/ps2_iop_host.cpp         |  3 ++
+ 5 files changed, 62 insertions(+), 9 deletions(-)
+
+diff --git a/ps2xIOP/spu2core/spu_device.cpp b/ps2xIOP/spu2core/spu_device.cpp
+index c27e4a0..b255df3 100644
+--- a/ps2xIOP/spu2core/spu_device.cpp
++++ b/ps2xIOP/spu2core/spu_device.cpp
+@@ -386,6 +386,10 @@ DmaResult Device::transfer(OrdinaryDma transfer)
+             if (((PlayMode & 4) == 4) && transfer.core == 0)
+                 Cores[0].InputPosRead = 0;
+             core.AutoDMAReadBuffer(0);
++            // A single block is taken at once: nothing is left for ReadInput to
++            // complete later, so the transfer is done (PCSX2: size == 512).
++            if (core.InputDataLeft == 0)
++                g_adma_completed |= static_cast<std::uint8_t>(1u << transfer.core);
+         }
+         core.AdmaInProgress = 1;
+         core.TADR = core.MADR + (size << 1);
+diff --git a/ps2xIOP/src/emulator/core/iop_cpu.cpp b/ps2xIOP/src/emulator/core/iop_cpu.cpp
+index 4b7670d..b109a43 100644
+--- a/ps2xIOP/src/emulator/core/iop_cpu.cpp
++++ b/ps2xIOP/src/emulator/core/iop_cpu.cpp
+@@ -360,7 +360,8 @@ namespace ps2x::iop::detail
+         {
+             const uint32_t address = cpu.gpr[rs] + static_cast<uint32_t>(simm);
+             const uint32_t memory = m_memory.read32(address & ~3u);
+-            const uint32_t old = cpu.gpr[rt];
++            // An LWL/LWR pair merges with the load still in its delay slot.
++            const uint32_t old = cpu.pendingLoad && cpu.pendingLoadReg == rt ? cpu.pendingLoadValue : cpu.gpr[rt];
+             static constexpr uint32_t masks[4] = {0x00FFFFFFu, 0x0000FFFFu, 0x000000FFu, 0x00000000u};
+             static constexpr uint32_t shifts[4] = {24u, 16u, 8u, 0u};
+             load(rt, (old & masks[address & 3u]) | (memory << shifts[address & 3u]));
+@@ -381,7 +382,8 @@ namespace ps2x::iop::detail
+         {
+             const uint32_t address = cpu.gpr[rs] + static_cast<uint32_t>(simm);
+             const uint32_t memory = m_memory.read32(address & ~3u);
+-            const uint32_t old = cpu.gpr[rt];
++            // An LWL/LWR pair merges with the load still in its delay slot.
++            const uint32_t old = cpu.pendingLoad && cpu.pendingLoadReg == rt ? cpu.pendingLoadValue : cpu.gpr[rt];
+             static constexpr uint32_t masks[4] = {0x00000000u, 0xFF000000u, 0xFFFF0000u, 0xFFFFFF00u};
+             static constexpr uint32_t shifts[4] = {0u, 8u, 16u, 24u};
+             load(rt, (old & masks[address & 3u]) | (memory >> shifts[address & 3u]));
+diff --git a/ps2xIOP/src/emulator/imports/iop_timrman.cpp b/ps2xIOP/src/emulator/imports/iop_timrman.cpp
+index fb5cb8e..5db14d8 100644
+--- a/ps2xIOP/src/emulator/imports/iop_timrman.cpp
++++ b/ps2xIOP/src/emulator/imports/iop_timrman.cpp
+@@ -439,6 +439,8 @@ namespace ps2x::iop::detail
+             if (!compareDue && !overflowDue)
+                 continue;
+ 
++            // The counter restarts at the event, not when it is served.
++            const uint64_t eventCycle = compareDue ? timer.compareCycle : timer.overflowCycle;
+             const Callback callback = compareDue ? timer.compareCallback : timer.overflowCallback;
+             timer.compareCycle = UINT64_MAX;
+             timer.overflowCycle = UINT64_MAX;
+@@ -461,7 +463,11 @@ namespace ps2x::iop::detail
+             if (compareDue)
+                 timer.compare = timer.width == 16u ? (result & 0xFFFFu) : result;
+             timer.counterBase = 0u;
+-            timer.counterBaseCycle = currentCycle;
++            timer.counterBaseCycle = eventCycle;
++            // Served later than the next compare: start over from now, or the
++            // counter would have to wrap before the timer fires again.
++            if (timer.compareCallback.function != 0u && counterValue(timer, currentCycle) >= timer.compare)
++                timer.counterBaseCycle = currentCycle;
+             schedule(timer, currentCycle);
+         }
+ 
+diff --git a/ps2xIOP/tests/iop_import_tests.cpp b/ps2xIOP/tests/iop_import_tests.cpp
+index dfedf9c..f959648 100644
+--- a/ps2xIOP/tests/iop_import_tests.cpp
++++ b/ps2xIOP/tests/iop_import_tests.cpp
+@@ -767,18 +767,56 @@ namespace
+         if (!expect(executor.calls == 0u, "timer callback ran too early"))
+             return false;
+         timrman.serviceDue(200u, executor);
+-        return expect(executor.calls == 1u, "timer callback did not run") &&
+-               expect(executor.lastAddress == 0x12340u, "timer called the wrong handler") &&
+-               expect(executor.lastArgument == 0x45670u, "timer passed the wrong common argument") &&
+-               expect(executor.lastGp == 0x89AB0u, "timer callback lost the registering module GP") &&
+-               expect(timrman.nextEventCycle(1000u) == 300u, "timer callback return did not rearm compare");
++        if (!expect(executor.calls == 1u, "timer callback did not run") ||
++            !expect(executor.lastAddress == 0x12340u, "timer called the wrong handler") ||
++            !expect(executor.lastArgument == 0x45670u, "timer passed the wrong common argument") ||
++            !expect(executor.lastGp == 0x89AB0u, "timer callback lost the registering module GP") ||
++            !expect(timrman.nextEventCycle(1000u) == 300u, "timer callback return did not rearm compare"))
++            return false;
++        // Served late: the period counts from the event, so the rate stays right.
++        timrman.serviceDue(330u, executor);
++        if (!expect(executor.calls == 2u && timrman.nextEventCycle(1000u) == 400u, "a late timer callback lost time"))
++            return false;
++        // Later than a whole period: start over from now instead of waiting for the counter to wrap.
++        timrman.serviceDue(650u, executor);
++        return expect(executor.calls == 3u && timrman.nextEventCycle(1000u) == 750u, "a very late timer did not fire again");
++    }
++
++    bool testUnalignedLoadPair()
++    {
++        IopMemory memory;
++        IopCpuCore core(memory);
++        const uint8_t bytes[8] = {0x10, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77};
++        for (uint32_t offset = 0; offset < 4u; ++offset)
++            for (const bool leftFirst : {true, false})
++            {
++                for (uint32_t i = 0; i < 8u; ++i)
++                    memory.write8(0x1000u + i, bytes[i]);
++                const uint32_t lwl = (0x22u << 26) | (4u << 21) | (2u << 16) | 3u; // lwl v0, 3(a0)
++                const uint32_t lwr = (0x26u << 26) | (4u << 21) | (2u << 16);      // lwr v0, 0(a0)
++                const uint32_t program[3] = {leftFirst ? lwl : lwr, leftFirst ? lwr : lwl, 0u};
++                for (uint32_t i = 0; i < 3u; ++i)
++                    memory.write32(0x2000u + 4u * i, program[i]);
++                IopCpuState cpu{};
++                cpu.pc = 0x2000u;
++                cpu.gpr[4] = 0x1000u + offset;
++                cpu.gpr[2] = 0xDEADBEEFu;
++                for (int i = 0; i < 3; ++i)
++                    if (!expect(core.executeInstruction(cpu), "unaligned load pair did not execute"))
++                        return false;
++                uint32_t expected = 0u;
++                std::memcpy(&expected, bytes + offset, 4u);
++                if (!expect(cpu.gpr[2] == expected, "LWL and LWR back to back did not merge"))
++                    return false;
++            }
++        return true;
+     }
+ }
+ 
+ int main()
+ {
+     if (!testLoadcoreRebootLibraryMode() || !testCdvdSpecialControl() || !testCdvdSearchFile() ||
+-        !testCdvdReadBufferOwnership() || !testDvdSectorTransfer() || !testHighAllocationAboveModuleImage() || !testCdvdSubcommandFifo() || !testSystemStatusEvent() || !testFlaggedDmaInterrupt() || !testSifOtherDataReceive() || !testTimrmanPeriodicCallback())
++        !testCdvdReadBufferOwnership() || !testDvdSectorTransfer() || !testHighAllocationAboveModuleImage() || !testCdvdSubcommandFifo() || !testSystemStatusEvent() || !testFlaggedDmaInterrupt() || !testSifOtherDataReceive() || !testTimrmanPeriodicCallback() || !testUnalignedLoadPair())
+         return 1;
+     std::cout << "ps2xIOP import tests passed\n";
+     return 0;
+diff --git a/ps2xRuntime/src/lib/ps2_iop_host.cpp b/ps2xRuntime/src/lib/ps2_iop_host.cpp
+index 91caac2..e263a38 100644
+--- a/ps2xRuntime/src/lib/ps2_iop_host.cpp
++++ b/ps2xRuntime/src/lib/ps2_iop_host.cpp
+@@ -698,6 +698,7 @@ bool PS2IopHostAdapter::readHostFile(uint64_t handle,
+                 const uint64_t within = offset > logical ? offset - logical : 0u;
+                 const size_t chunk = static_cast<size_t>(std::min<uint64_t>(count - copied, part.size - within));
+                 const uint64_t position = uint64_t(part.lba) * 2048u + within;
++                ps2_disc::noteGameRead(position, chunk);
+                 if (position >= file.imageSize)
+                 {
+                     // A mod file: sectors past the image end.
+@@ -723,6 +724,8 @@ bool PS2IopHostAdapter::readHostFile(uint64_t handle,
+         return true;
+     }
+ 
++    if (it->second.generation != 0u)
++        ps2_disc::noteGameRead(offset, size);
+     // Whole-image reads (CDVD sectors) past the image end are mod files when
+     // a registered disc has them there; otherwise this is an ordinary read.
+     if (size != 0u && offset + size > it->second.imageSize)
+-- 
+2.56.0
+

@@ -1,0 +1,257 @@
+From b8c9e9941c34cd9068de88e44b3045eff4c980df Mon Sep 17 00:00:00 2001
+From: ObeseCatLord <6099645+ObeseCatLord@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 02:54:08 -0600
+Subject: [PATCH 203/204] GS: publish a frame's pictures together
+
+Both eyes, both widescreen halves and the 8x parts of a game frame are published only once all of them have finished, and no newer set is published while one is being taken, so a picture is never put together from two game frames.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ ps2xRuntime/include/runtime/gs/gs_pgs.h |  4 +
+ ps2xRuntime/src/lib/gs/gs_pgs.cpp       | 97 +++++++++++++++++++++++--
+ ps2xRuntime/src/lib/gs/gs_texpacks.cpp  |  2 +-
+ 3 files changed, 94 insertions(+), 9 deletions(-)
+
+diff --git a/ps2xRuntime/include/runtime/gs/gs_pgs.h b/ps2xRuntime/include/runtime/gs/gs_pgs.h
+index 78917ce..f0f8b2b 100644
+--- a/ps2xRuntime/include/runtime/gs/gs_pgs.h
++++ b/ps2xRuntime/include/runtime/gs/gs_pgs.h
+@@ -11,6 +11,7 @@
+ #include <cstddef>
+ #include <cstdint>
+ #include <functional>
++#include <mutex>
+ #include <string>
+ #include <vector>
+ 
+@@ -63,6 +64,9 @@ namespace ga2_pgs
+     // Widescreen detail: a second instance half an output pixel right of eye 0 (takeEyeFrame / zero copy eye 1), its
+     // columns to be interleaved with eye 0's for wide (hor+) pictures.
+     bool wideDetail();
++    // Held while the frames of both eyes (or widescreen halves) are taken: no newer pair is published in between, so
++    // what the two takes return belongs to the same game frame.
++    std::unique_lock<std::mutex> holdFrames();
+     // uiSplit (optional): the frame was drawn without its UI layer (see takeUiFrame).
+     // gameTime (optional): the game time of the iteration that drew it (GA2_PRESENT_SHOTS).
+     bool takeEyeFrame(int eye, std::vector<uint8_t> &rgba, uint32_t &width, uint32_t &height,
+diff --git a/ps2xRuntime/src/lib/gs/gs_pgs.cpp b/ps2xRuntime/src/lib/gs/gs_pgs.cpp
+index 5c0e293..196cf45 100644
+--- a/ps2xRuntime/src/lib/gs/gs_pgs.cpp
++++ b/ps2xRuntime/src/lib/gs/gs_pgs.cpp
+@@ -145,6 +145,7 @@ namespace
+         std::shared_ptr<const ga2_hitext::FrameText> text; // the port's text and prompts drawn in it
+         uint64_t flip = 0;       // the guest flip it shows and that iteration's game time (GA2_FRAMETRACE_FRAMES)
+         double flipTime = 0.0;
++        uint64_t tick = 0;       // the vsync tick it was scanned out in (the instances of a group publish it together)
+         // Zero copy (ga2_pgs::enableZeroCopy): the slot's exportable image (the whole picture, RGBA8, for the
+         // window's OpenGL), the semaphore the GPU signals once it is written, and a native-size image the buffer is
+         // copied from. Handles are exported once per image and handed to the presentation thread with its first
+@@ -299,6 +300,22 @@ namespace
+         uint64_t lastFlip = ~0ull; // the guest flip of the last sealed frame text
+         uint64_t tickFlip = 0;     // the tick being scanned out: its flip and game time (Tick)
+         double tickFlipTime = 0.0;
++        uint64_t tick = 0;         // counts vsync ticks
++        bool groupDrop = false;    // this tick's frame is copied by no instance of the group (a ring is full)
++
++        // The instances whose pictures belong together (both widescreen halves, both stereo eyes, the four 8x parts).
++        std::vector<Eye *> group()
++        {
++            std::vector<Eye *> out;
++            for (uint32_t e = 0; e < eyeCount; ++e)
++                out.push_back(&eyes[e]);
++            for (uint32_t j = 0; j < jitterCount; ++j)
++                out.push_back(&eyes[3 + j]);
++            return out;
++        }
++        bool grouped(const Eye &eye) const { return eyeCount + jitterCount > 1u && &eye != &eyes[2]; }
++        // Held while a group's frames are published, and by the presentation thread while it takes them.
++        std::mutex groupMutex;
+ 
+         std::mutex frameMutex;
+         std::condition_variable frameCv; // a new frame is ready for the presentation thread (waitFreshFrame)
+@@ -846,6 +863,39 @@ namespace
+         }
+     }
+ 
++    // Publishes a group's finished frames, oldest tick first, each only once every instance's copy of that tick has
++    // finished: the presentation thread never sees parts of two different frames. Never waits: while the presentation
++    // thread is taking a group the frames stay in their rings for the next call.
++    void publishGroupLocked(State &s)
++    {
++        std::unique_lock<std::mutex> hold(s.groupMutex, std::try_to_lock);
++        if (!hold.owns_lock())
++            return;
++        const std::vector<Eye *> group = s.group();
++        for (;;)
++        {
++            uint64_t tick = ~0ull;
++            for (Eye *eye : group)
++                for (ReadbackSlot &slot : eye->slots)
++                    if (slot.pending && slot.fence)
++                        tick = std::min(tick, slot.tick);
++            if (tick == ~0ull)
++                return;
++            ReadbackSlot *parts[6] = {};
++            for (size_t i = 0; i < group.size(); ++i)
++                for (ReadbackSlot &slot : group[i]->slots)
++                    if (slot.pending && slot.fence && slot.tick == tick)
++                    {
++                        if (!slot.fence->wait_timeout(0))
++                            return;
++                        parts[i] = &slot;
++                    }
++            for (size_t i = 0; i < group.size(); ++i)
++                if (parts[i])
++                    consumeSlotLocked(s, *group[i], *parts[i]);
++        }
++    }
++
+     bool validHandle(const ExternalHandle &h)
+     {
+ #ifdef _WIN32
+@@ -1010,14 +1060,15 @@ namespace
+                         std::shared_ptr<const ga2_hitext::FrameText> text = nullptr)
+     {
+         // slotIndex is the oldest submission.
+-        pollReadbackLocked(s, eye);
++        if (!s.grouped(eye))
++            pollReadbackLocked(s, eye);
+         if (s.noReadback)
+         {
+             s.skippedReadbacks.fetch_add(1, std::memory_order_relaxed);
+             return;
+         }
+         ReadbackSlot &slot = eye.slots[eye.slotIndex];
+-        if (slot.pending)
++        if (slot.pending || (s.groupDrop && s.grouped(eye)))
+         {
+             s.droppedReadbacks.fetch_add(1, std::memory_order_relaxed);
+             return; // GPU is behind; drop this frame's copy
+@@ -1031,6 +1082,7 @@ namespace
+             slot.text = std::move(text);
+             slot.flip = s.tickFlip;
+             slot.flipTime = s.tickFlipTime;
++            slot.tick = s.tick;
+             slot.pending = true;
+             eye.slotIndex = (eye.slotIndex + 1u) % ga2_pgs::kReadbackSlots;
+             return;
+@@ -1069,6 +1121,7 @@ namespace
+         slot.text = std::move(text);
+         slot.flip = s.tickFlip;
+         slot.flipTime = s.tickFlipTime;
++        slot.tick = s.tick;
+         slot.pending = true;
+         eye.slotIndex = (eye.slotIndex + 1u) % ga2_pgs::kReadbackSlots;
+     }
+@@ -1251,6 +1304,10 @@ namespace ga2_pgs
+         gifCapture().write(0xFFFFFFFFu, t.raw, sizeof(t.raw));
+         s.tickFlip = t.flip;
+         s.tickFlipTime = t.flipTime;
++        ++s.tick;
++        const bool grouped = s.eyeCount + s.jitterCount > 1u;
++        if (grouped)
++            publishGroupLocked(s); // the workers are idle here
+         const auto t0 = std::chrono::steady_clock::now();
+         // The CRTC registers by value (the workers run later).
+         struct Crtc
+@@ -1293,12 +1350,19 @@ namespace ga2_pgs
+                 // Full colour follows (the dither asks for the PS2's 16-bit picture); never on the UI layer instance.
+                 static const bool fullColor = envInt("GA2_PGS_FULL_COLOR", 1) != 0;
+                 const bool full = fullColor && wanted == 0 && inst.hacks.ui_layer != 2;
+-                if (inst.hacks.disable_dither != (wanted == 0) || inst.hacks.full_color_scanout != full)
+-                {
+-                    inst.hacks.disable_dither = wanted == 0;
+-                    inst.hacks.full_color_scanout = full;
+-                    inst.gs.set_hacks(inst.hacks);
+-                }
++                const auto apply = [&inst, wanted, full] {
++                    if (inst.hacks.disable_dither != (wanted == 0) || inst.hacks.full_color_scanout != full)
++                    {
++                        inst.hacks.disable_dither = wanted == 0;
++                        inst.hacks.full_color_scanout = full;
++                        inst.gs.set_hacks(inst.hacks);
++                    }
++                };
++                // A jitter instance belongs to its worker from here to the end of the tick.
++                if (InstanceWorker *w = s.worker(e))
++                    w->post(apply);
++                else
++                    apply();
+             }
+ 
+         VSyncInfo info = {};
+@@ -1330,6 +1394,16 @@ namespace ga2_pgs
+         // vsync, or it is still the last one), kept with its picture.
+         const auto frameText = ga2_hitext::sealFrame(t.newFrame, std::move(t.pieces));
+         s.lastFlip = t.flip;
++        // A group's frame is copied by all of its instances or by none (only this thread fills the rings).
++        s.groupDrop = false;
++        if (grouped)
++        {
++            if (!s.jitterCount)
++                publishGroupLocked(s);
++            for (Eye *eye : s.group())
++                if (!(eye->hacks.drop_draws && !shown.active) && eye->slots[eye->slotIndex].pending)
++                    s.groupDrop = true;
++        }
+         // The jitter instances scan out and read back side by side with eye 0 (their workers).
+         for (uint32_t j = 0; j < s.jitterCount; ++j)
+         {
+@@ -1415,6 +1489,8 @@ namespace ga2_pgs
+         // Every instance has its frame before the next one starts.
+         for (uint32_t j = 0; j < s.jitterCount; ++j)
+             s.jitterWorkers[j].wait();
++        if (grouped)
++            publishGroupLocked(s);
+         const auto t1 = std::chrono::steady_clock::now();
+         s.vsyncMs += std::chrono::duration<double, std::milli>(t1 - t0).count();
+         ++s.swaps;
+@@ -1524,6 +1600,8 @@ namespace ga2_pgs
+         return takeEyeFrame(0, rgba, width, height, setup, nullptr);
+     }
+ 
++    std::unique_lock<std::mutex> holdFrames() { return std::unique_lock<std::mutex>(state().groupMutex); }
++
+     bool uiLayer() { return state().uiLayer; }
+     void setTableSplit(bool on) { g_tableSplit.store(on); }
+ 
+@@ -1609,6 +1687,7 @@ namespace ga2_pgs
+             return false;
+         Eye *eyes[4] = {&s.eyes[0], &s.eyes[3], &s.eyes[4], &s.eyes[5]};
+         TakenFrame frames[4];
++        auto hold = holdFrames(); // published together: all four are of the same game frame
+         {
+             // All four of the same game frame, or none.
+             std::lock_guard<std::mutex> lock(s.frameMutex);
+@@ -1623,6 +1702,7 @@ namespace ga2_pgs
+                     releaseFrame(f);
+                 return false;
+             }
++        hold.unlock();
+         width = frames[0].width;
+         height = frames[0].height;
+         ga2_hitext::setPresented(frames[0].text);
+@@ -1864,6 +1944,7 @@ namespace ga2_pgs
+     bool wideDetail() { return false; }
+     bool waitFreshFrame(int) { return false; }
+     bool takeEyeFrame(int, std::vector<uint8_t> &, uint32_t &, uint32_t &, ga2_stereo::Setup &, bool *, double *, uint64_t *) { return false; }
++    std::unique_lock<std::mutex> holdFrames() { return {}; }
+     bool uiLayer() { return false; }
+     void setTableSplit(bool) {}
+     bool takeUiFrame(std::vector<uint8_t> &, uint32_t &, uint32_t &, bool &) { return false; }
+diff --git a/ps2xRuntime/src/lib/gs/gs_texpacks.cpp b/ps2xRuntime/src/lib/gs/gs_texpacks.cpp
+index 1d6a9fb..fc82617 100644
+--- a/ps2xRuntime/src/lib/gs/gs_texpacks.cpp
++++ b/ps2xRuntime/src/lib/gs/gs_texpacks.cpp
+@@ -1010,7 +1010,7 @@ namespace ga2_texpacks
+                         digestWords(digest, reinterpret_cast<const uint8_t *>(palette), sizeof(palette));
+                     digestRegion(g_vram, tex0, rx, ry, w, h, digest);
+                     memoKey.layout0 = (tex0 & 0x3FFFFFFull) | uint64_t(rx) << 26 | uint64_t(ry) << 36 | uint64_t(w) << 46;
+-                    memoKey.layout1 = uint64_t(h) | uint64_t(paletted);
++                    memoKey.layout1 = uint64_t(h) << 1 | uint64_t(paletted);
+                     memoKey.d0 = digest.a ^ (digest.c << 1 | digest.c >> 63);
+                     memoKey.d1 = digest.b ^ (digest.d << 7 | digest.d >> 57);
+                     if (const auto hit = g_memo.find(memoKey); hit != g_memo.end())
+-- 
+2.56.0
+

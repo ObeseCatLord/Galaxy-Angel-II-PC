@@ -158,3 +158,53 @@ class EntryPointGenerationTests(unittest.TestCase):
                     self.generator(private, "eigou-1", observed)):
                 ga2.generate(private, "eigou-1", build=self.toolchain)
             self.assertNotIn("stubs", observed[0])
+
+
+NOP, JR_RA, BRANCH, ADDIU = 0, 0x03E00008, 0x10000003, 0x24020001
+
+
+class DelaySlotTests(unittest.TestCase):
+    """A function map that cuts a branch from its delay slot, and the check of the generated code."""
+
+    BASE = 0x00100000
+
+    def elf(self, directory, words):
+        header = struct.pack("<16sHHIIIIIHHHHHH", b"\x7fELF\x01\x01\x01" + b"\0" * 9,
+                             2, 8, 1, self.BASE, 52, 0, 0, 52, 32, 1, 40, 0, 0)
+        size = 4 * len(words)
+        segment = struct.pack("<8I", 1, 84, self.BASE, self.BASE, size, size, 5, 16)
+        path = Path(directory) / "boot.elf"
+        path.write_bytes(header + segment + struct.pack(f"<{len(words)}I", *words))
+        return path
+
+    def test_block_on_a_delay_slot_joins_the_one_before(self):
+        with tempfile.TemporaryDirectory() as directory:
+            elf = self.elf(directory, [NOP, JR_RA, ADDIU, NOP])
+            text = ("Name,Start,End,Size\nentry_00100000,0x00100000,0x00100008,8\n"
+                    "entry_00100008,0x00100008,0x00100010,8\n")
+            merged, names = ga2.merge_delay_slot_starts(elf, text)
+            self.assertEqual(names, ["entry_00100008"])
+            self.assertEqual(merged, "Name,Start,End,Size\nentry_00100000,0x00100000,0x00100010,16\n")
+
+    def test_real_function_after_a_branch_stays(self):
+        with tempfile.TemporaryDirectory() as directory:
+            elf = self.elf(directory, [NOP, JR_RA, ADDIU, NOP])
+            text = ("Name,Start,End,Size\nFUN_00100000,0x00100000,0x00100008,8\n"
+                    "FUN_00100008,0x00100008,0x00100010,8\n")
+            self.assertEqual(ga2.merge_delay_slot_starts(elf, text), (text, []))
+
+    def test_generated_code_check(self):
+        with tempfile.TemporaryDirectory() as directory:
+            elf = self.elf(directory, [BRANCH, ADDIU, NOP, NOP])
+            output = Path(directory) / "generated"
+            output.mkdir()
+            (output / "register_functions.cpp").write_text("    r(a); // 0x100000\n")
+            code = output / "entry_100000_0x100000.cpp"
+            whole = ("    // 0x100000: 0x10000003  b\n    // 0x100004: 0x24020001  addiu\n"
+                     "    ctx->pc = 0x100000u;\n    return;\n")
+            code.write_text(whole)
+            self.assertEqual(ga2.check_generated(output, elf), [])
+            code.write_text(whole.replace("    // 0x100004: 0x24020001  addiu\n", ""))
+            self.assertIn("no delay slot", ga2.check_generated(output, elf)[0])
+            code.write_text(whole.replace("ctx->pc = 0x100000u", "ctx->pc = 0x100010u"))
+            self.assertIn("0x100010, which is not registered", ga2.check_generated(output, elf)[0])

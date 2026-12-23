@@ -48,7 +48,8 @@ namespace
     }
 
     // <mod>/exe/<program>.tsv for every enabled mod (GA2_MODS lists the mods'
-    // files/ folders, lowest priority first; later patches win).
+    // files/ folders, highest priority first). In that order: a patch needs the original bytes, so the first mod that
+    // changes a string wins and the others leave it alone.
     std::vector<std::filesystem::path> patchFiles(const char *program)
     {
         std::vector<std::filesystem::path> out;
@@ -69,8 +70,7 @@ namespace
             }
             rest = end == std::string_view::npos ? std::string_view() : rest.substr(end + 1);
         }
-        // GA2_MODS is highest priority first: apply the lowest first.
-        return {out.rbegin(), out.rend()};
+        return out;
     }
 
     void applyFile(uint8_t *rdram, const std::filesystem::path &file)
@@ -95,7 +95,7 @@ namespace
                 b.pop_back();
             const unsigned long at = std::strtoul(address.c_str(), nullptr, 0);
             if (!parseHex(a, original) || !parseHex(b, replacement) || original.empty() ||
-                at < 0x100000u || at + original.size() + replacement.size() + 1 >= kRamSize)
+                at < 0x100000u || at >= kRamSize || original.size() >= kRamSize - at || replacement.size() + 1 >= kRamSize - at)
             {
                 std::cerr << "[ga2 exe text] " << file.string() << ":" << n << ": malformed\n";
                 ++skipped;
@@ -119,7 +119,7 @@ namespace
         }
         std::cerr << "[ga2 exe text] " << file.string() << ": " << applied << " string(s) replaced";
         if (skipped)
-            std::cerr << ", " << skipped << " skipped (original not found or no room)";
+            std::cerr << ", " << skipped << " skipped (changed by a mod above it, original not found or no room)";
         std::cerr << '\n';
     }
 

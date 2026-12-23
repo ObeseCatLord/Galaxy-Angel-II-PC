@@ -7,6 +7,7 @@
 #include <cstring>
 #include <fstream>
 #include <iostream>
+#include <mutex>
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -118,8 +119,20 @@ namespace ga2
         return std::vector<std::string>(argv, argv + argc);
     }
 
+    namespace
+    {
+        // The launcher changes the environment for a game while its worker may be starting a tool: glibc's setenv must
+        // not run beside getenv or a spawn.
+        std::mutex &environmentMutex()
+        {
+            static std::mutex mutex;
+            return mutex;
+        }
+    }
+
     std::string getEnvironment(const char *name)
     {
+        std::lock_guard lock(environmentMutex());
 #ifdef _WIN32
         const std::wstring wideName = toWide(name);
         const DWORD size = GetEnvironmentVariableW(wideName.c_str(), nullptr, 0);
@@ -135,12 +148,35 @@ namespace ga2
 
     void setEnvironment(const char *name, const std::string &value)
     {
+        std::lock_guard lock(environmentMutex());
 #ifdef _WIN32
         // An empty value removes the variable on Windows, like an unset one.
         SetEnvironmentVariableW(toWide(name).c_str(), value.empty() ? nullptr : toWide(value).c_str());
 #else
         setenv(name, value.c_str(), 1);
 #endif
+    }
+
+    bool writeTextFile(const std::filesystem::path &path, const std::string &text)
+    {
+        std::error_code error;
+        std::filesystem::create_directories(path.parent_path(), error);
+        std::filesystem::path temporary = path;
+        temporary += ".tmp";
+        {
+            std::ofstream out(temporary, std::ios::binary | std::ios::trunc);
+            out << text;
+            out.close(); // a full disk shows only once everything is written out
+            if (!out)
+            {
+                std::cerr << "[ga2] cannot write " << pathUtf8(path) << std::endl;
+                std::filesystem::remove(temporary, error);
+                return false;
+            }
+        }
+        std::filesystem::rename(temporary, path, error);
+        if (error) std::cerr << "[ga2] cannot write " << pathUtf8(path) << ": " << error.message() << std::endl;
+        return !error;
     }
 
     // Runs one engine process to completion, output appended to `log`.
@@ -202,7 +238,11 @@ namespace ga2
             if (error == 0) error = posix_spawn_file_actions_adddup2(&actions, 1, 2);
         }
         pid_t pid = 0;
-        if (error == 0) error = posix_spawn(&pid, argv[0], &actions, nullptr, argv.data(), environ);
+        if (error == 0)
+        {
+            std::lock_guard lock(environmentMutex());
+            error = posix_spawn(&pid, argv[0], &actions, nullptr, argv.data(), environ);
+        }
         posix_spawn_file_actions_destroy(&actions);
         if (error != 0)
         {

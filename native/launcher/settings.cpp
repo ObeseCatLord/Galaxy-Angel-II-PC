@@ -1,6 +1,8 @@
 #include "settings.h"
 #include "process.h"
 
+#include <sstream>
+
 #include <algorithm>
 #include <cstdlib>
 #include <fstream>
@@ -125,13 +127,14 @@ namespace ga2
 
     void Settings::save(const std::filesystem::path &file) const
     {
-        std::ofstream out(file, std::ios::trunc);
+        std::ostringstream out;
         const auto &table = options();
         for (size_t i = 0; i < table.size(); ++i)
             out << table[i].key << '=' << ga2_options::storedValue(i, m_choices[i], m_numbers[i]) << '\n';
         out << "window_scale=" << windowScale << '\n';
         out << "settings_version=" << kSettingsVersion << '\n';
         if (!lastGame.empty()) out << "last_game=" << lastGame << '\n';
+        writeTextFile(file, out.str());
     }
 
     void Settings::applyToEnvironment(const std::filesystem::path &dataDir) const

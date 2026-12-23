@@ -18,6 +18,7 @@
 // way (docs/rendering/horplus-2d.md).
 #include "game_overrides.h"
 #include "ga2_hud.h"
+#include "ga2_tablemode.h"
 #include "ps2_runtime.h"
 #include "ps2_runtime_macros.h"
 #include "runtime/ga2_activity.h"
@@ -441,8 +442,21 @@ namespace
     {
         int side; // Anchor, or kSpread
         Rect bounds;
+        uint32_t slot = 0; // where the layout's list points to the item
     };
     std::unordered_map<uint32_t, LayoutSide> g_layoutSide; // item -> its layout
+    // What was noted about an item holds while its owner's list still points to it: items are freed and their memory
+    // is used again.
+    const LayoutSide *layoutOf(const uint8_t *rdram, uint32_t item)
+    {
+        const auto it = g_layoutSide.find(item);
+        if (it == g_layoutSide.end())
+            return nullptr;
+        if (word(rdram, it->second.slot) == item)
+            return &it->second;
+        g_layoutSide.erase(it);
+        return nullptr;
+    }
     // Edge-anchored layouts seen recently (the radar): primitives drawn outside
     // any item draw (the radar's own-unit blips) inside one's bounds take its
     // side, so they stay with what they are drawn over.
@@ -455,7 +469,18 @@ namespace
     std::unordered_map<uint32_t, EdgeArea> g_edgeAreas; // layout -> area
     bool edgeAreaSide(float x0, float y0, float x1, float y1, Anchor &side); // below
     bool g_kind2Placed = false; // the item draw placed a kind-2 (ortho model) item itself
-    std::unordered_set<uint32_t> g_centreItems;             // 2D layer items that always stay centred (ga2_hud::keepCentred)
+    // 2D layer items that always stay centred (ga2_hud::keepCentred), and where their owner points to them.
+    std::unordered_map<uint32_t, uint32_t> g_centreItems;
+    bool centred(const uint8_t *rdram, uint32_t item)
+    {
+        const auto it = g_centreItems.find(item);
+        if (it == g_centreItems.end())
+            return false;
+        if (word(rdram, it->second) == item)
+            return true;
+        g_centreItems.erase(it);
+        return false;
+    }
 
     // Large centred items (the cockpit reticle, pop-up panels), seen
     // recently: whatever lies inside one's inscribed ellipse (radius +5%,
@@ -505,7 +530,7 @@ namespace
         const uint32_t count = record ? word(rdram, record + 0x14) : 0u;
         if (count == 0 || count > 256 || children < 0x100000u || children >= 0x2000000u)
             return;
-        std::vector<uint32_t> items;
+        std::vector<uint32_t> items, slots;
         std::vector<Rect> rects;
         for (uint32_t i = 0; i < count; ++i)
         {
@@ -515,6 +540,7 @@ namespace
                 !itemRect(rdram, child, r))
                 continue;
             items.push_back(child);
+            slots.push_back(children + 4u * i);
             rects.push_back(r);
         }
         if (items.empty())
@@ -539,8 +565,8 @@ namespace
         int side = sideOfGroup(u);
         if (side != kSpread)
         {
-            for (const uint32_t child : items)
-                g_layoutSide[child] = {side, u};
+            for (size_t i = 0; i < items.size(); ++i)
+                g_layoutSide[items[i]] = {side, u, slots[i]};
             if (side != AnchorCentre)
                 g_edgeAreas[layout] = {u, Anchor(side), ga2_activity::nowNanos()};
         }
@@ -613,7 +639,7 @@ namespace
                 int side = backdrop(rects[i]) ? int(kSpread) : sideOfGroup(b);
                 if (side == kSpread && bandRoots.count(root(i)))
                     side = b.x0 < kSixth ? int(AnchorLeft) : b.x1 > 640.0f - kSixth ? int(AnchorRight) : int(AnchorCentre);
-                g_layoutSide[items[i]] = {side, b};
+                g_layoutSide[items[i]] = {side, b, slots[i]};
             }
         }
         if (std::getenv("GA2_HUD_LOG"))
@@ -676,11 +702,12 @@ namespace
     {
         if (!edgeScene(rdram))
             return AnchorCentre;
-        if (!g_centreItems.empty() && g_centreItems.count(item))
+        if (centred(rdram, item))
             return AnchorCentre;
         Rect own;
         const bool hasRect = itemRect(rdram, item, own);
-        if (hasRect && own.x1 - own.x0 <= 72.0f && own.y1 - own.y0 <= 72.0f && !g_layoutSide.count(item) &&
+        const LayoutSide *layout = layoutOf(rdram, item);
+        if (hasRect && own.x1 - own.x0 <= 72.0f && own.y1 - own.y0 <= 72.0f && !layout &&
             onUnitIcon(own))
         {
             g_worldCx = 0.5f * (own.x0 + own.x1);
@@ -688,11 +715,10 @@ namespace
         }
         if (hasRect)
             noteFrame(item, own);
-        const auto layout = g_layoutSide.find(item);
-        if (layout != g_layoutSide.end() && layout->second.side != kSpread)
-            return insideFrame(layout->second.bounds) ? AnchorCentre : Anchor(layout->second.side);
+        if (layout && layout->side != kSpread)
+            return insideFrame(layout->bounds) ? AnchorCentre : Anchor(layout->side);
         // An item of no layout drawn inside an edge-anchored one (the radar's blips) goes with it.
-        if (Anchor side; hasRect && layout == g_layoutSide.end() && edgeAreaSide(own.x0, own.y0, own.x1, own.y1, side))
+        if (Anchor side; hasRect && !layout && edgeAreaSide(own.x0, own.y0, own.x1, own.y1, side))
             return side;
         if (!hasRect || spansWidth(own.x0, own.x1) || insideFrame(own))
             return AnchorCentre;
@@ -813,7 +839,7 @@ namespace
         Rect r;
         if (kind == 2u || !itemRect(rdram, item, r) || r.x1 - r.x0 < 4.0f || r.y1 - r.y0 < 4.0f)
             return;
-        if ((!g_centreItems.empty() && g_centreItems.count(item)) || (r.x1 - r.x0 > 560.0f && r.y1 - r.y0 > 400.0f))
+        if (centred(rdram, item) || (r.x1 - r.x0 > 560.0f && r.y1 - r.y0 > 400.0f))
             return;
         const Anchor side = sideOf(r.x0, r.x1);
         if (ga2_activity::wideFrame())
@@ -828,7 +854,7 @@ namespace
     void itemDraw(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
         g_rdram = rdram;
-        if (g_capture.load(std::memory_order_relaxed))
+        if (ga2_hud::capturing())
         {
             const uint32_t item = GPR_U32(ctx, 4), kind = word(rdram, item + 8);
             captureItem(rdram, item, kind);
@@ -1106,14 +1132,15 @@ void ga2_hud::setUnitIcons(const float *xy, int count)
     g_unitIconsAt = ga2_activity::nowNanos();
 }
 
-void ga2_hud::keepCentred(uint32_t item)
+void ga2_hud::keepCentred(uint32_t item, uint32_t slot)
 {
-    g_centreItems.insert(item);
+    g_centreItems[item] = slot;
 }
 
 bool ga2_hud::capturing()
 {
-    return g_capture.load(std::memory_order_relaxed);
+    // Only while the table shows the map: other views and the end of the battle do not switch it off themselves.
+    return g_capture.load(std::memory_order_relaxed) && ga2_tablemode::active();
 }
 
 void ga2_hud::markMapItem(uint32_t item)

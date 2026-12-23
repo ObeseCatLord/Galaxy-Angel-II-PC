@@ -35,6 +35,7 @@ import argparse
 import csv
 import datetime
 import glob
+import hashlib
 import io
 import json
 import re
@@ -1008,7 +1009,8 @@ README = [
     ("Writing the English", S_HEAD),
     ("Write each message as one paragraph. The build tool word-wraps at spaces to the dialogue box width "
      "(372 pixels, 3 lines of size 18, about 40-45 characters per line) with the game's own font metrics. "
-     "A line break you type in the cell is kept as a forced break.", 0),
+     "A single line break in the cell is only layout and is joined; leave an empty line for a forced break. "
+     "Choices, menus and captions keep their line breaks.", 0),
     ("A message box holds 3 lines; longer text is reported by the build and should be split by the script "
      "editor, not here (one row = one message).", 0),
     ("Only characters that exist in Shift-JIS can be shown: plain ASCII is drawn proportionally; there "
@@ -1217,7 +1219,7 @@ def name_edits(sheets: dict) -> tuple[dict, list]:
     return edits, errors
 
 
-def write_name_tables(private: Path, disc: str, names: dict, out: Path) -> int:
+def write_name_tables(private: Path, disc: str, names: dict, out: Path, write) -> int:
     """Writes out/adv/charNNN.tbl (the disc's table with the NAMEnn values
     replaced) for every character with English names; returns the count."""
     iso = sorted(glob.glob(str(private / "discs" / disc / "*.iso")))[0]
@@ -1239,9 +1241,7 @@ def write_name_tables(private: Path, disc: str, names: dict, out: Path) -> int:
         new, count = re.subn(rb"(?m)^(NAME(\d+)\s*=)([^\r\n]*?)(\s*(?://[^\r\n]*)?\r?)$", repl, data)
         if not count:
             raise SystemExit(f"{disc}: {path} has no NAME lines")
-        dst = out / path
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        dst.write_bytes(new)
+        write(out / path, new)
         n += 1
     return n
 
@@ -1276,6 +1276,31 @@ def cmd_check(args) -> int:
     return 1 if errors else 0
 
 
+IMPORT_RECORD = ".script_xlsx-files.txt"
+
+
+class ImportedFiles:
+    """What an import writes into the work folder. The next import deletes those files first (a script whose English
+    was taken out of the workbook must not be built from its old file), unless they were edited since."""
+
+    def __init__(self, work: Path):
+        self.work = work
+        self.record = work / IMPORT_RECORD
+        for line in self.record.read_text(encoding="utf-8").splitlines() if self.record.is_file() else []:
+            digest, _, name = line.partition(" ")
+            path = (work / name).resolve()
+            if name and work.resolve() in path.parents and path.is_file() \
+                    and hashlib.sha256(path.read_bytes()).hexdigest() == digest:
+                path.unlink()
+        self.record.unlink(missing_ok=True)
+
+    def write(self, path: Path, data: bytes) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+        with self.record.open("a", encoding="utf-8") as out:  # at once: a later error must not lose it
+            out.write(f"{hashlib.sha256(data).hexdigest()} {path.relative_to(self.work).as_posix()}\n")
+
+
 def cmd_import(args) -> int:
     private = Path(args.private).resolve()
     sheets = read_xlsx(Path(args.xlsx))
@@ -1301,6 +1326,7 @@ def cmd_import(args) -> int:
         raise SystemExit(f"{len(errors)} problem(s); nothing written")
     work = Path(args.work)
     dumps = private / "research" / "modding" / "dumps"
+    imported = ImportedFiles(work)
     total = 0
     for disc, scripts in sorted(edits.items()):
         dst = work / disc
@@ -1316,11 +1342,11 @@ def cmd_import(args) -> int:
                 out_lines.append(line)
             text = "\n".join(out_lines)
             ga2asb.assemble(text)          # must still assemble
-            (dst / f"{script}.gasm").write_text(text, encoding="utf-8")
+            imported.write(dst / f"{script}.gasm", text.encode("utf-8"))
             total += len(table)
         print(f"{disc}: {len(scripts)} script(s), {sum(len(t) for t in scripts.values())} line(s) -> {dst}")
     for disc, table in sorted(names.items()):
-        n = write_name_tables(private, disc, table, work / disc / "extra")
+        n = write_name_tables(private, disc, table, work / disc / "extra", imported.write)
         print(f"{disc}: {n} character table(s) with English names -> {work / disc / 'extra'}")
     extra_discs = set()
     if args.extra_xlsx:
@@ -1343,9 +1369,7 @@ def cmd_import(args) -> int:
                     if (disc, path) in written:
                         raise SystemExit(f"{disc}:{path} is edited by both {written[disc, path]} and {book}")
                     written[disc, path] = book
-                    dst = work / disc / "extra" / path
-                    dst.parent.mkdir(parents=True, exist_ok=True)
-                    dst.write_bytes(data)
+                    imported.write(work / disc / "extra" / path, data)
                 extra_discs.add(disc)
                 print(f"{disc}: {len(paths)} battle/UI/credits file(s) -> {work / disc / 'extra'}")
             print(f"{used} row(s) imported from {book}")
@@ -1355,7 +1379,8 @@ def cmd_import(args) -> int:
     if args.build:
         mod = Path(args.build) / args.mod_id
         files = mod / "files"
-        for disc in sorted(set(edits) | set(names) | extra_discs):
+        built = sorted(set(edits) | set(names) | extra_discs)
+        for disc in built:
             iso = sorted(glob.glob(str(private / "discs" / disc / "*.iso")))[0]
             (work / disc).mkdir(parents=True, exist_ok=True)
             argv = ["build", iso, str(work / disc), str(files), "--target", "strm",
@@ -1379,7 +1404,8 @@ def cmd_import(args) -> int:
             print(f"{n} program string patch(es) -> {mod / 'exe'}")
         # The message a save brings back in the language it was made in (restore_text.py).
         import restore_text
-        restore_text.main([str(private), str(mod)])
+        if built:
+            restore_text.main([str(private), str(mod), "--discs", *built])
         print(f"mod written to {mod}")
     print(f"{total} translated line(s) imported; {len(omitted)} marked {OMITTED} kept in Japanese")
     return 0

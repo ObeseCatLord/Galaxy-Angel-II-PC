@@ -81,7 +81,7 @@ namespace ga2
         std::error_code ec;
         std::filesystem::create_directories(work, ec);
         const std::string sky = defaultSky(disc.id);
-        const int code = spawnAndWait({pathUtf8(python), pathUtf8(tool), pathUtf8(imported->image), "-o", pathUtf8(work), "--sky",
+        const int code = spawnAndWait({pathUtf8(python), "-X", "utf8", pathUtf8(tool), pathUtf8(imported->image), "-o", pathUtf8(work), "--sky",
                                        sky, "--cube", "0", "--no-backdrops"},
                                       library.dataDir() / "logs" / "skybox.log", true);
         const auto rendered = work / (disc.bootPath + 1) / sky / (sky + "_equirect.png");

@@ -11,6 +11,7 @@
 //   ga2 --start <entry|last>    start a game without the menu
 //   --data-dir <dir>            library, memory cards, settings and logs (default: <program folder>/data)
 //   --engine-dir <dir>          where the ga2_<disc> engines are (default: next to ga2)
+#include "runtime/ga2_gamepad.h"
 #include "library.h"
 #include "runtime/ga2_menu_select.h"
 
@@ -221,12 +222,14 @@ namespace
                     prepareMods(m_library, m_settings.value("language"));
                     const int code = runEngine(m_library.engineCommand(*start, m_engineDir), logFor(m_library, *start),
                                                [this] { refreshEnvironment(m_library); });
+                    std::lock_guard lock(m_mutex);
                     m_status = code == 0 ? std::string("Returned from ") + start->title
                                          : std::string(start->title) + " stopped (code " + std::to_string(code) +
                                                "); see " + logFor(m_library, *start).string();
                 }
                 catch (const std::exception &error)
                 {
+                    std::lock_guard lock(m_mutex);
                     m_status = std::string("Could not start ") + start->title + ": " + error.what();
                 }
                 m_settings = Settings::load(settingsFile(m_library));
@@ -298,7 +301,14 @@ namespace
                     std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return char(std::tolower(c)); });
                     if (ext == ".iso" && entry.is_regular_file(ec) &&
                         !known.count(std::filesystem::weakly_canonical(entry.path(), ec)))
-                        out.push_back(entry.path());
+                    {
+                        // A second image of a disc that can be played already is left alone (dropping it on the window
+                        // still replaces the first); hashing it at every start would take minutes.
+                        const std::string id = ga2::Library::identify(entry.path());
+                        const auto disc = id.empty() ? std::nullopt : m_library.disc(id);
+                        if (!disc || !disc->available) // (or its image was moved here)
+                            out.push_back(entry.path());
+                    }
                 }
             return out;
         }
@@ -370,12 +380,12 @@ namespace
                     if (!importing()) startImport(std::move(images));
                 }
                 // R or Triangle / Y: add the images in the isos folders.
-                if (IsKeyPressed(KEY_R) || IsGamepadButtonPressed(0, GAMEPAD_BUTTON_RIGHT_FACE_UP))
+                if (IsKeyPressed(KEY_R) || IsGamepadButtonPressed(ga2_gamepad::index(), GAMEPAD_BUTTON_RIGHT_FACE_UP))
                     importFolderImages();
-                const bool up = IsKeyPressed(KEY_UP) || IsGamepadButtonPressed(0, GAMEPAD_BUTTON_LEFT_FACE_UP);
-                const bool down = IsKeyPressed(KEY_DOWN) || IsGamepadButtonPressed(0, GAMEPAD_BUTTON_LEFT_FACE_DOWN);
-                const bool confirm = IsKeyPressed(KEY_ENTER) || IsGamepadButtonPressed(0, GAMEPAD_BUTTON_RIGHT_FACE_RIGHT) ||
-                                     IsGamepadButtonPressed(0, GAMEPAD_BUTTON_RIGHT_FACE_DOWN);
+                const bool up = IsKeyPressed(KEY_UP) || IsGamepadButtonPressed(ga2_gamepad::index(), GAMEPAD_BUTTON_LEFT_FACE_UP);
+                const bool down = IsKeyPressed(KEY_DOWN) || IsGamepadButtonPressed(ga2_gamepad::index(), GAMEPAD_BUTTON_LEFT_FACE_DOWN);
+                const bool confirm = IsKeyPressed(KEY_ENTER) || IsGamepadButtonPressed(ga2_gamepad::index(), GAMEPAD_BUTTON_RIGHT_FACE_RIGHT) ||
+                                     IsGamepadButtonPressed(ga2_gamepad::index(), GAMEPAD_BUTTON_RIGHT_FACE_DOWN);
                 // A row is highlighted while the pointer is over it, or after Up / Down until the mouse moves again;
                 // a click starts the hovered row, Enter / Circle the one the keys chose (and nothing otherwise).
                 const Vector2 mouse = GetMousePosition();
@@ -388,13 +398,13 @@ namespace
                 const int chosen = clicked ? hovered : confirm ? m_select.keySelection() : -1;
                 // Options screen: O key or the Options button.
                 // Pads: Select / View opens Mods, Start / Menu Options.
-                if (IsKeyPressed(KEY_M) || IsGamepadButtonPressed(0, GAMEPAD_BUTTON_MIDDLE_LEFT) ||
+                if (IsKeyPressed(KEY_M) || IsGamepadButtonPressed(ga2_gamepad::index(), GAMEPAD_BUTTON_MIDDLE_LEFT) ||
                     (CheckCollisionPointRec(mouse, modsButton()) && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)))
                 {
                     modsScreen();
                     continue;
                 }
-                if (IsKeyPressed(KEY_O) || IsGamepadButtonPressed(0, GAMEPAD_BUTTON_MIDDLE_RIGHT) ||
+                if (IsKeyPressed(KEY_O) || IsGamepadButtonPressed(ga2_gamepad::index(), GAMEPAD_BUTTON_MIDDLE_RIGHT) ||
                     (CheckCollisionPointRec(mouse, optionsButton()) && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)))
                 {
                     optionsScreen();
@@ -405,6 +415,7 @@ namespace
                 {
                     const auto &entry = entries[size_t(chosen)];
                     if (m_library.canStart(entry)) return &entry;
+                    std::lock_guard lock(m_mutex);
                     m_status = std::string(entry.title) + " needs discs that are not added yet";
                 }
                 draw();
@@ -450,8 +461,8 @@ namespace
                 const Vector2 mouse = GetMousePosition();
                 const Rectangle back{48.0f, float(GetScreenHeight() - 80), 160.0f, 40.0f};
                 if (IsKeyPressed(KEY_ESCAPE) || IsKeyPressed(KEY_BACKSPACE) ||
-                    IsGamepadButtonPressed(0, GAMEPAD_BUTTON_RIGHT_FACE_RIGHT) ||
-                    IsGamepadButtonPressed(0, GAMEPAD_BUTTON_MIDDLE_LEFT) ||
+                    IsGamepadButtonPressed(ga2_gamepad::index(), GAMEPAD_BUTTON_RIGHT_FACE_RIGHT) ||
+                    IsGamepadButtonPressed(ga2_gamepad::index(), GAMEPAD_BUTTON_MIDDLE_LEFT) ||
                     (CheckCollisionPointRec(mouse, back) && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)))
                     break;
                 auto rowRect = [&](size_t i) {
@@ -464,8 +475,8 @@ namespace
                     for (size_t i = 0; i < list.size(); ++i)
                         if (CheckCollisionPointRec(mouse, rowRect(i))) hovered = int(i);
                     select.begin(hovered, GetMouseDelta().x != 0.0f || GetMouseDelta().y != 0.0f, IsMouseButtonPressed(MOUSE_BUTTON_LEFT));
-                    if (IsKeyPressed(KEY_UP) || IsGamepadButtonPressed(0, GAMEPAD_BUTTON_LEFT_FACE_UP)) select.move(-1, int(list.size()));
-                    if (IsKeyPressed(KEY_DOWN) || IsGamepadButtonPressed(0, GAMEPAD_BUTTON_LEFT_FACE_DOWN)) select.move(1, int(list.size()));
+                    if (IsKeyPressed(KEY_UP) || IsGamepadButtonPressed(ga2_gamepad::index(), GAMEPAD_BUTTON_LEFT_FACE_UP)) select.move(-1, int(list.size()));
+                    if (IsKeyPressed(KEY_DOWN) || IsGamepadButtonPressed(ga2_gamepad::index(), GAMEPAD_BUTTON_LEFT_FACE_DOWN)) select.move(1, int(list.size()));
                     // A click acts on the hovered row; Enter, Space and the priority keys on the row the keys chose.
                     if (hovered >= 0 && IsMouseButtonPressed(MOUSE_BUTTON_LEFT) && list[size_t(hovered)].language.empty())
                     {
@@ -477,15 +488,15 @@ namespace
                     {
                         const ga2::ModInfo &mod = list[size_t(chosen)];
                         if ((IsKeyPressed(KEY_ENTER) || IsKeyPressed(KEY_SPACE) ||
-                             IsGamepadButtonPressed(0, GAMEPAD_BUTTON_RIGHT_FACE_DOWN)) && mod.language.empty())
+                             IsGamepadButtonPressed(ga2_gamepad::index(), GAMEPAD_BUTTON_RIGHT_FACE_DOWN)) && mod.language.empty())
                         {
                             mods.setEnabled(mod.id, !mods.enabled(mod.id));
                             changed = true;
                         }
                         const int delta = (IsKeyPressed(KEY_LEFT_BRACKET) || IsKeyPressed(KEY_PAGE_UP) ||
-                                           IsGamepadButtonPressed(0, GAMEPAD_BUTTON_LEFT_TRIGGER_1)) ? -1
+                                           IsGamepadButtonPressed(ga2_gamepad::index(), GAMEPAD_BUTTON_LEFT_TRIGGER_1)) ? -1
                                           : (IsKeyPressed(KEY_RIGHT_BRACKET) || IsKeyPressed(KEY_PAGE_DOWN) ||
-                                             IsGamepadButtonPressed(0, GAMEPAD_BUTTON_RIGHT_TRIGGER_1)) ? 1 : 0;
+                                             IsGamepadButtonPressed(ga2_gamepad::index(), GAMEPAD_BUTTON_RIGHT_TRIGGER_1)) ? 1 : 0;
                         if (delta)
                         {
                             const std::string id = mod.id;
@@ -580,7 +591,7 @@ namespace
                                           m_settings.choice(size_t(chosenBefore)) == table[size_t(chosenBefore)].customChoice;
                 // Backspace deletes a digit while a number is chosen (Esc leaves).
                 if (IsKeyPressed(KEY_ESCAPE) || (IsKeyPressed(KEY_BACKSPACE) && !customChosen) ||
-                    IsGamepadButtonPressed(0, GAMEPAD_BUTTON_RIGHT_FACE_RIGHT) ||
+                    IsGamepadButtonPressed(ga2_gamepad::index(), GAMEPAD_BUTTON_RIGHT_FACE_RIGHT) ||
                     (CheckCollisionPointRec(mouse, back) && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)))
                 {
                     commitEdit();
@@ -610,8 +621,8 @@ namespace
                     if (CheckCollisionPointRec(mouse, optionRow(i, first))) hovered = int(i);
                 const bool pressed = IsMouseButtonPressed(MOUSE_BUTTON_LEFT), pressedRight = IsMouseButtonPressed(MOUSE_BUTTON_RIGHT);
                 select.begin(hovered, GetMouseDelta().x != 0.0f || GetMouseDelta().y != 0.0f, pressed || pressedRight);
-                const bool up = IsKeyPressed(KEY_UP) || IsGamepadButtonPressed(0, GAMEPAD_BUTTON_LEFT_FACE_UP);
-                const bool down = IsKeyPressed(KEY_DOWN) || IsGamepadButtonPressed(0, GAMEPAD_BUTTON_LEFT_FACE_DOWN);
+                const bool up = IsKeyPressed(KEY_UP) || IsGamepadButtonPressed(ga2_gamepad::index(), GAMEPAD_BUTTON_LEFT_FACE_UP);
+                const bool down = IsKeyPressed(KEY_DOWN) || IsGamepadButtonPressed(ga2_gamepad::index(), GAMEPAD_BUTTON_LEFT_FACE_DOWN);
                 if (up) select.move(-1, int(table.size()));
                 if (down) select.move(1, int(table.size()));
                 // Digits typed over a row with a number choose that row.
@@ -650,10 +661,10 @@ namespace
                         if (!edit.empty()) { commitEdit(true); target = -1; }
                         else delta = 1;
                     }
-                    if (IsKeyPressed(KEY_RIGHT) || IsGamepadButtonPressed(0, GAMEPAD_BUTTON_LEFT_FACE_RIGHT) ||
-                        IsGamepadButtonPressed(0, GAMEPAD_BUTTON_RIGHT_FACE_DOWN))
+                    if (IsKeyPressed(KEY_RIGHT) || IsGamepadButtonPressed(ga2_gamepad::index(), GAMEPAD_BUTTON_LEFT_FACE_RIGHT) ||
+                        IsGamepadButtonPressed(ga2_gamepad::index(), GAMEPAD_BUTTON_RIGHT_FACE_DOWN))
                         delta = 1;
-                    if (IsKeyPressed(KEY_LEFT) || IsGamepadButtonPressed(0, GAMEPAD_BUTTON_LEFT_FACE_LEFT))
+                    if (IsKeyPressed(KEY_LEFT) || IsGamepadButtonPressed(ga2_gamepad::index(), GAMEPAD_BUTTON_LEFT_FACE_LEFT))
                         delta = -1;
                     if (delta) commitEdit();
                     // The list scrolls to show the row the keys moved to.

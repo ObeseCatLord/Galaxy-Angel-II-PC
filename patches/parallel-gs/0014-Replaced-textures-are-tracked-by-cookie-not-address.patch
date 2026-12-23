@@ -1,0 +1,80 @@
+From 051b6453f1ddb172cbccf1a8e596d643908f1412 Mon Sep 17 00:00:00 2001
+From: ObeseCatLord <6099645+ObeseCatLord@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 02:53:51 -0600
+Subject: [PATCH] Replaced textures are tracked by cookie, not address
+
+The host evicts its images, and a decoded texture that got the memory of an evicted one was sampled as a replacement. An image the host gives again is already in its sampling layout, so it needs no second transition.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ gs/gs_renderer.cpp | 9 ++++++---
+ gs/gs_renderer.hpp | 6 ++++--
+ 2 files changed, 10 insertions(+), 5 deletions(-)
+
+diff --git a/gs/gs_renderer.cpp b/gs/gs_renderer.cpp
+index 71e8a34..ffa8ed1 100644
+--- a/gs/gs_renderer.cpp
++++ b/gs/gs_renderer.cpp
+@@ -1313,7 +1313,7 @@ void GSRenderer::recycle_image_handle(Vulkan::ImageHandle image)
+ 	// [texreplace] a host replacement image is owned by the host (its cache keeps it alive) and is sampled as the whole
+ 	// PS2 texture. Pooling it would hand it out as storage for the next texture of the same size: the VRAM decode
+ 	// overwrites the replacement, and the new texture inherits the "replaced" sampling (whole-texture scale, per-sample).
+-	if (replaced_images.count(&*image) != 0)
++	if (is_replaced_image(&*image))
+ 		return;
+ 	// Have to defer this until render pass is flushed, since an invalidate doesn't mean the texture is
+ 	// immune from reuse.
+@@ -1374,13 +1374,15 @@ Vulkan::ImageHandle GSRenderer::create_cached_texture(const TextureDescriptor &d
+ 
+ 	assert(desc.rect.width && desc.rect.height);
+ 
++	bool replaced_again = false; // the host gave this image before: it is in its sampling layout already
+ 	bool replaced = false;   // [texreplace] BT3-Recomp: host-provided image instead of a VRAM decode
+ 	Vulkan::ImageHandle img;
+ 	if (replacement_iface && desc.samples == 1 && !desc.alpha_only_write)
+ 	{
+ 		img = replacement_iface->replace(desc, replacement_tex0, replacement_texclut, replacement_2d, *device);
+ 		replaced = bool(img);
+-		if (replaced) replaced_images.insert(&*img);
++		if (replaced)
++			replaced_again = !replaced_images.insert(img->get_cookie()).second;
+ 	}
+ 	if (!img)
+ 		img = pull_image_handle_from_slab(desc.rect.width, desc.rect.height, desc.rect.levels, desc.samples);
+@@ -1442,7 +1444,8 @@ Vulkan::ImageHandle GSRenderer::create_cached_texture(const TextureDescriptor &d
+ 	barrier.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+ 	barrier.dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+ 
+-	post_image_barriers.push_back(barrier);
++	if (!replaced_again)
++		post_image_barriers.push_back(barrier);
+ 	{   // [texreplace] C++14: a default member initializer makes TextureUpload a non-aggregate
+ 		TextureUpload up;
+ 		up.image = img;
+diff --git a/gs/gs_renderer.hpp b/gs/gs_renderer.hpp
+index 9a1a682..9a05cb3 100644
+--- a/gs/gs_renderer.hpp
++++ b/gs/gs_renderer.hpp
+@@ -282,7 +282,7 @@ public:
+ 	}
+ 	// A host image covers the WHOLE PS2 texture at its own resolution (never the cached crop): the sampling setup must
+ 	// normalise by the PS2 size with no rect offset. Pointers stay valid: the host keeps its images alive.
+-	bool is_replaced_image(const Vulkan::Image *img) const { return replaced_images.count(img) != 0; }   // [texreplace]
++	bool is_replaced_image(const Vulkan::Image *img) const { return replaced_images.count(img->get_cookie()) != 0; }   // [texreplace]
+ 	explicit GSRenderer(PageTracker &tracker);
+ 	bool init(Vulkan::Device *device, const GSOptions &options);
+ 	~GSRenderer();
+@@ -506,7 +506,9 @@ private:
+ 	TextureReplacementInterface *replacement_iface = nullptr;
+ 	uint64_t replacement_tex0 = 0, replacement_texclut = 0;
+ 	bool replacement_2d = false;
+-	std::unordered_set<const Vulkan::Image *> replaced_images;
++	// By cookie: unlike addresses they are never used again (the host evicts its images, and a decoded texture may get
++	// the memory of an evicted one).
++	std::unordered_set<uint64_t> replaced_images;
+ 	void bind_textures(Vulkan::CommandBuffer &cmd, const RenderPass &rp);
+ 
+ 	bool bound_texture_has_array = false;
+-- 
+2.56.0
+

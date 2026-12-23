@@ -1,0 +1,680 @@
+From 2e9a21daa1322a299f2d43d49d30ac8562f0f356 Mon Sep 17 00:00:00 2001
+From: ObeseCatLord <6099645+ObeseCatLord@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 02:53:43 -0600
+Subject: [PATCH 201/204] EE, VU1, VIF1 and DMA corner cases
+
+VU1 MAX, MINI, ABS and I-register values keep their raw bits; VIF1 UNPACK handles WL=0 and V4-5; DMA reads scratchpad addresses and empty chains; a call cut short at its own entry is no longer taken for a finished one.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ ps2xRuntime/include/ps2_runtime.h             |  3 +
+ ps2xRuntime/include/runtime/ps2_address.h     |  2 +-
+ ps2xRuntime/include/runtime/ps2_vu1_exec.inl  | 47 ++++++++++++---
+ ps2xRuntime/include/runtime/ps2_vu1_step.inl  |  8 +--
+ .../src/lib/Kernel/Stubs/Helpers/Support.h    |  2 +
+ .../src/lib/Kernel/Stubs/MemoryCard.cpp       |  9 ++-
+ ps2xRuntime/src/lib/ps2_ipu.cpp               |  3 +-
+ ps2xRuntime/src/lib/ps2_memory.cpp            | 22 ++++---
+ ps2xRuntime/src/lib/ps2_runtime.cpp           | 36 +++++++++---
+ ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp  | 24 ++++----
+ ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp       | 21 +++++--
+ ps2xTest/src/ps2_runtime_expansion_tests.cpp  | 58 +++++++++++++++++++
+ ps2xTest/src/ps2_vu1_tests.cpp                | 26 +++++++++
+ 13 files changed, 207 insertions(+), 54 deletions(-)
+
+diff --git a/ps2xRuntime/include/ps2_runtime.h b/ps2xRuntime/include/ps2_runtime.h
+index 46e6f75..6f05c89 100644
+--- a/ps2xRuntime/include/ps2_runtime.h
++++ b/ps2xRuntime/include/ps2_runtime.h
+@@ -548,6 +548,9 @@ private:
+     VU1Interpreter m_vu1{VU1Interpreter::Unit::VU1};
+     R5900Context m_cpuContext;
+     std::unique_ptr<EeScheduler> m_eeScheduler;
++    // EE executor only: the innermost guest function left through a checkpoint
++    // or a jump for the scheduler instead of returning (see dispatchGuestBranch).
++    bool m_guestUnwound = false;
+     mutable std::mutex m_eeKernelStateMutex;
+     std::unordered_map<int, std::vector<EeExitHandlerRegistration>> m_eeExitHandlers;
+     std::unordered_map<uint32_t, uint32_t> m_eeSyscallOverrides;
+diff --git a/ps2xRuntime/include/runtime/ps2_address.h b/ps2xRuntime/include/runtime/ps2_address.h
+index f7689e0..7e7776a 100644
+--- a/ps2xRuntime/include/runtime/ps2_address.h
++++ b/ps2xRuntime/include/runtime/ps2_address.h
+@@ -47,7 +47,7 @@ static inline constexpr bool Ps2IsPhysicalSpecialAddress(uint32_t physAddr)
+            Ps2AddressInRange(physAddr, PS2_SCRATCHPAD_BASE, PS2_SCRATCHPAD_SIZE) ||
+            Ps2AddressInRange(physAddr, PS2_IO_BASE, PS2_IO_SIZE) ||
+            Ps2AddressInRange(physAddr, PS2_GS_PRIV_REG_BASE, PS2_GS_PRIV_REG_SIZE) ||
+-           (physAddr >= PS2_VU0_DATA_BASE && physAddr < (PS2_VU1_CODE_BASE + PS2_VU1_CODE_SIZE));
++           (physAddr >= 0x11000000u && physAddr < 0x11010000u); // VU0 and VU1 code and data
+ }
+ 
+ static inline constexpr bool Ps2IsSpecialAddress(uint32_t addr)
+diff --git a/ps2xRuntime/include/runtime/ps2_vu1_exec.inl b/ps2xRuntime/include/runtime/ps2_vu1_exec.inl
+index 8848a00..e2ed9a4 100644
+--- a/ps2xRuntime/include/runtime/ps2_vu1_exec.inl
++++ b/ps2xRuntime/include/runtime/ps2_vu1_exec.inl
+@@ -139,6 +139,32 @@ namespace ga2_vu1
+     }
+ #endif
+ }
++namespace ga2_vu1
++{
++    // MAX and MINI compare the operands' raw bits as sign-magnitude integers
++    // and copy one of them unchanged: no normalization. Microcode uses
++    // MAX vfA, vfB, vfB to move integers (colours, addresses) too.
++    __attribute__((always_inline)) inline int32_t magnitudeOrder(int32_t bits)
++    {
++        return bits < 0 ? bits ^ 0x7FFFFFFF : bits;
++    }
++    __attribute__((always_inline)) inline void maxLane(float *dst, const float *a, const float *b)
++    {
++        int32_t x, y;
++        std::memcpy(&x, a, sizeof(x));
++        std::memcpy(&y, b, sizeof(y));
++        x = magnitudeOrder(x) > magnitudeOrder(y) ? x : y;
++        std::memcpy(dst, &x, sizeof(x));
++    }
++    __attribute__((always_inline)) inline void minLane(float *dst, const float *a, const float *b)
++    {
++        int32_t x, y;
++        std::memcpy(&x, a, sizeof(x));
++        std::memcpy(&y, b, sizeof(y));
++        x = magnitudeOrder(x) < magnitudeOrder(y) ? x : y;
++        std::memcpy(dst, &x, sizeof(x));
++    }
++}
+ using ga2_vu1::laneForComponent;
+ __attribute__((always_inline)) inline float VU1Interpreter::broadcast(const float *vf, uint8_t bc)
+ {
+@@ -1035,9 +1061,8 @@ __attribute__((always_inline)) inline void VU1Interpreter::execUpper(uint32_t in
+     case 0x12:
+     case 0x13: // MAXbc
+     {
+-        float bc = broadcast(vt, op & 3);
+         for (int c = 0; c < 4; c++)
+-            result[c] = (vs[c] > bc) ? vs[c] : bc;
++            ga2_vu1::maxLane(result + c, m_state.vf[fs] + c, m_state.vf[ft] + (op & 3));
+         applyDest(vd, result, dest);
+         return;
+     }
+@@ -1046,9 +1071,8 @@ __attribute__((always_inline)) inline void VU1Interpreter::execUpper(uint32_t in
+     case 0x16:
+     case 0x17: // MINIbc
+     {
+-        float bc = broadcast(vt, op & 3);
+         for (int c = 0; c < 4; c++)
+-            result[c] = (vs[c] < bc) ? vs[c] : bc;
++            ga2_vu1::minLane(result + c, m_state.vf[fs] + c, m_state.vf[ft] + (op & 3));
+         applyDest(vd, result, dest);
+         return;
+     }
+@@ -1070,7 +1094,7 @@ __attribute__((always_inline)) inline void VU1Interpreter::execUpper(uint32_t in
+         return;
+     case 0x1D: // MAXi
+         for (int c = 0; c < 4; c++)
+-            result[c] = (vs[c] > i) ? vs[c] : i;
++            ga2_vu1::maxLane(result + c, m_state.vf[fs] + c, &m_state.i);
+         applyDest(vd, result, dest);
+         return;
+     case 0x1E: // MULi
+@@ -1080,7 +1104,7 @@ __attribute__((always_inline)) inline void VU1Interpreter::execUpper(uint32_t in
+         return;
+     case 0x1F: // MINIi
+         for (int c = 0; c < 4; c++)
+-            result[c] = (vs[c] < i) ? vs[c] : i;
++            ga2_vu1::minLane(result + c, m_state.vf[fs] + c, &m_state.i);
+         applyDest(vd, result, dest);
+         return;
+     case 0x20: // ADDq
+@@ -1140,7 +1164,7 @@ __attribute__((always_inline)) inline void VU1Interpreter::execUpper(uint32_t in
+         return;
+     case 0x2B: // MAX
+         for (int c = 0; c < 4; c++)
+-            result[c] = (vs[c] > vt[c]) ? vs[c] : vt[c];
++            ga2_vu1::maxLane(result + c, m_state.vf[fs] + c, m_state.vf[ft] + c);
+         applyDest(vd, result, dest);
+         return;
+     case 0x2C: // SUB
+@@ -1162,7 +1186,7 @@ __attribute__((always_inline)) inline void VU1Interpreter::execUpper(uint32_t in
+         return;
+     case 0x2F: // MINI
+         for (int c = 0; c < 4; c++)
+-            result[c] = (vs[c] < vt[c]) ? vs[c] : vt[c];
++            ga2_vu1::minLane(result + c, m_state.vf[fs] + c, m_state.vf[ft] + c);
+         applyDest(vd, result, dest);
+         return;
+ 
+@@ -1310,7 +1334,12 @@ __attribute__((always_inline)) inline void VU1Interpreter::execUpper(uint32_t in
+             return;
+         case 0x1D: // ABS
+             for (int c = 0; c < 4; c++)
+-                result[c] = std::fabs(vs[c]);
++            {
++                uint32_t bits;
++                std::memcpy(&bits, m_state.vf[fs] + c, sizeof(bits));
++                bits &= 0x7FFFFFFFu;
++                std::memcpy(result + c, &bits, sizeof(bits));
++            }
+             applyDest(vtDest, result, dest);
+             return;
+         case 0x1E: // MULAi
+diff --git a/ps2xRuntime/include/runtime/ps2_vu1_step.inl b/ps2xRuntime/include/runtime/ps2_vu1_step.inl
+index e741afc..8a2a24a 100644
+--- a/ps2xRuntime/include/runtime/ps2_vu1_step.inl
++++ b/ps2xRuntime/include/runtime/ps2_vu1_step.inl
+@@ -196,9 +196,7 @@ __attribute__((always_inline)) inline VU1Interpreter::StepResult VU1Interpreter:
+     if (decoded.iBit)
+     {
+         execUpper(decoded.upper, decoded.flagMode);
+-        float immediate = 0.0f;
+-        std::memcpy(&immediate, &decoded.lower, sizeof(immediate));
+-        m_state.i = normalizeOperand(immediate);
++        std::memcpy(&m_state.i, &decoded.lower, sizeof(m_state.i)); // raw: its arithmetic readers normalize
+     }
+     else if (decoded.upperVfShadowReg != 0u)
+     {
+@@ -538,9 +536,7 @@ __attribute__((always_inline)) inline VU1Interpreter::StepResult VU1Interpreter:
+         execUpper(decoded.upper, decoded.flagMode);
+         if (decoded.iBit)
+         {
+-            float immediate = 0.0f;
+-            std::memcpy(&immediate, &decoded.lower, sizeof(immediate));
+-            m_state.i = normalizeOperand(immediate);
++            std::memcpy(&m_state.i, &decoded.lower, sizeof(m_state.i)); // raw: its arithmetic readers normalize
+         }
+         else
+             execLower(decoded.lower, a.vuData, a.dataSize, *a.gs, a.memory, decoded.upper);
+diff --git a/ps2xRuntime/src/lib/Kernel/Stubs/Helpers/Support.h b/ps2xRuntime/src/lib/Kernel/Stubs/Helpers/Support.h
+index bee32d0..fd0a864 100644
+--- a/ps2xRuntime/src/lib/Kernel/Stubs/Helpers/Support.h
++++ b/ps2xRuntime/src/lib/Kernel/Stubs/Helpers/Support.h
+@@ -445,6 +445,8 @@ namespace
+         const uint64_t readGeneration = ps2_disc::generation();
+         if (mountedImage && !ps2_disc::imageReadable())
+         { g_lastCdError = -1; return false; }
++        if (mountedImage)
++            ps2_disc::noteGameRead(offsetBytes, byteCount);
+         std::vector<uint8_t> staged(byteCount, 0u);
+         // Positional 64-bit reads (ga2_fileread.h): disc images are over 4 GB and seekg/long seeks stop at 2 GiB on Windows.
+         const ga2_fileread::File file(path);
+diff --git a/ps2xRuntime/src/lib/Kernel/Stubs/MemoryCard.cpp b/ps2xRuntime/src/lib/Kernel/Stubs/MemoryCard.cpp
+index 021315d..2f0b005 100644
+--- a/ps2xRuntime/src/lib/Kernel/Stubs/MemoryCard.cpp
++++ b/ps2xRuntime/src/lib/Kernel/Stubs/MemoryCard.cpp
+@@ -1380,12 +1380,11 @@ namespace ps2_stubs
+             {
+                 const size_t bytesWritten = std::fwrite(src, 1u, static_cast<size_t>(size), it->second.file);
+                 result = std::ferror(it->second.file) ? kMcResultDeniedPermit : static_cast<int32_t>(bytesWritten);
+-                if (!std::ferror(it->second.file))
+-                {
+-                    std::fflush(it->second.file);
+-                }
+-                else
++                // A short write only reaches the disk here: a full disk shows
++                // up in the flush, not in fwrite.
++                if (std::ferror(it->second.file) || std::fflush(it->second.file) != 0)
+                 {
++                    result = kMcResultDeniedPermit;
+                     std::clearerr(it->second.file);
+                 }
+             }
+diff --git a/ps2xRuntime/src/lib/ps2_ipu.cpp b/ps2xRuntime/src/lib/ps2_ipu.cpp
+index 5beb603..5202004 100644
+--- a/ps2xRuntime/src/lib/ps2_ipu.cpp
++++ b/ps2xRuntime/src/lib/ps2_ipu.cpp
+@@ -1113,7 +1113,8 @@ bool IpuDevice::sliceIntraDct(int cc, uint8_t *dest, int stride, bool skip)
+     if (!skip || m_pos[3])
+     {
+         m_pos[3] = 0;
+-        if (!getWord())
++        // A DC value takes up to 10 + 11 bits, and getBits reads before it refills.
++        if (!fillBuffer(21))
+         {
+             m_pos[3] = 1;
+             return false;
+diff --git a/ps2xRuntime/src/lib/ps2_memory.cpp b/ps2xRuntime/src/lib/ps2_memory.cpp
+index 6aea56f..86ec97f 100644
+--- a/ps2xRuntime/src/lib/ps2_memory.cpp
++++ b/ps2xRuntime/src/lib/ps2_memory.cpp
+@@ -219,13 +219,19 @@ namespace
+         uint32_t upper = 0;
+     };
+ 
++    // Bit 31 of a DMA address (MADR, TADR, a tag's ADDR) selects the scratchpad.
++    inline uint32_t dmaAddress(uint32_t address)
++    {
++        return (address & 0x80000000u) != 0u ? PS2_SCRATCHPAD_BASE + (address & (PS2_SCRATCHPAD_SIZE - 1u)) : address;
++    }
++
+     inline DmaTagView decodeDmaTag(uint64_t tag)
+     {
+         DmaTagView out{};
+         out.qwc = static_cast<uint16_t>(tag & 0xFFFFu);
+         out.id = static_cast<uint8_t>((tag >> 28u) & 0x7u);
+         out.irq = ((tag >> 31u) & 0x1ull) != 0ull;
+-        out.addr = static_cast<uint32_t>((tag >> 32u) & 0x7FFFFFFFu);
++        out.addr = dmaAddress(static_cast<uint32_t>(tag >> 32u));
+         out.upper = static_cast<uint32_t>((tag >> 16u) & 0xFFFFu);
+         return out;
+     }
+@@ -1662,8 +1668,8 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
+             {
+                 auto enqueueTransfer = [&](uint32_t srcAddr, uint32_t qwCount)
+                 {
+-                    if (qwCount == 0)
+-                        return;
++                    // QWC 0 moves nothing but still ends the transfer (interrupt, STR).
++                    srcAddr = dmaAddress(srcAddr);
+                     const bool scratch = isScratchpad(srcAddr);
+                     PendingTransfer pt;
+                     pt.fromScratchpad = scratch;
+@@ -1680,13 +1686,13 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
+                 uint32_t chcr = value;
+                 uint32_t mode = (chcr >> 2) & 0x3;
+ 
+-                if (mode == 0 && qwc > 0)
++                if (mode == 0)
+                 {
+                     enqueueTransfer(madr, qwc);
+                 }
+                 else if (mode == 1)
+                 {
+-                    uint32_t tagAddr = m_ioRegisters[channelBase + 0x30];
++                    uint32_t tagAddr = dmaAddress(m_ioRegisters[channelBase + 0x30]);
+                     uint32_t asr0 = m_ioRegisters[channelBase + 0x40];
+                     uint32_t asr1 = m_ioRegisters[channelBase + 0x50];
+                     uint32_t asp = (chcr >> 4) & 0x3u;
+@@ -1787,7 +1793,7 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
+                         uint16_t tagQwc = static_cast<uint16_t>(tag & 0xFFFF);
+                         uint32_t id = static_cast<uint32_t>((tag >> 28) & 0x7);
+                         const bool irq = ((tag >> 31) & 0x1ull) != 0ull;
+-                        uint32_t addr = static_cast<uint32_t>((tag >> 32) & 0x7FFFFFFF);
++                        uint32_t addr = dmaAddress(static_cast<uint32_t>(tag >> 32));
+                         lastTagUpper = static_cast<uint32_t>((tag >> 16) & 0xFFFFu);
+                         ++tagsProcessed;
+ 
+@@ -1887,7 +1893,7 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
+                     chcr = (chcr & 0x0000FFFFu) | (lastTagUpper << 16);
+                     m_ioRegisters[channelBase + 0x00] = chcr;
+ 
+-                    if (!chainBuf.empty())
++                    // An empty chain completes as well.
+                     {
+                         PendingTransfer pt;
+                         pt.fromScratchpad = false;
+@@ -2463,7 +2469,7 @@ void PS2Memory::processIpuOutputDma()
+     }
+     // D_CTRL.STS == fromIPU: publish the stall address.
+     if (dctrl != m_ioRegisters.end() && ((dctrl->second >> 4u) & 3u) == 3u)
+-        m_ioRegisters[0x1000E020u] = madr;
++        m_ioRegisters[0x1000E060u] = madr; // D_STADR
+     if (qwc == 0u)
+         completeDmacChannel(kChannel, 3u);
+ }
+diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
+index 849e7f0..dc4976b 100644
+--- a/ps2xRuntime/src/lib/ps2_runtime.cpp
++++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
+@@ -1,3 +1,4 @@
++#include "runtime/ga2_native3d.h"
+ #include "runtime/gs/gs_pgs.h"
+ #include "ps2_runtime.h"
+ #include "ps2_disc_mount.h"
+@@ -634,6 +635,7 @@ static void UploadFrame(Texture2D &tex, Texture2D &shown, PS2Runtime *rt, uint32
+ {
+     if (ga2_pgs::rendering() && !ga2_pgs::jittered() && ga2_zerocopy::init())
+     {
++        const auto hold = ga2_pgs::holdFrames(); // both eyes / halves of the same game frame
+         static std::vector<uint8_t> s_small, s_eyeSmall;
+         static uint32_t s_width = 0u, s_height = 0u;
+         static bool s_sharedShown = false;
+@@ -755,10 +757,13 @@ static void UploadFrame(Texture2D &tex, Texture2D &shown, PS2Runtime *rt, uint32
+             s_height = fh;
+             if (ga2_pgs::stereo())
+                 ga2_vr::setEyeFrame(0, shown.id, shown.width, shown.height, float(fw), float(fh), setup, split);
+-            else if (const unsigned composed = ga2_nativemap::compose(shown.id, shown.width, shown.height, flip,
+-                                                                     DesktopUiTexture(), split);
+-                     composed != shown.id)
+-                shown = Texture2D{composed, shown.width, shown.height, 1, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8};
++            else if (!ga2_pgs::wideDetail()) // (forced on with GA2_PGS_WIDE_DETAIL: the map stays the game's)
++            {
++                const unsigned composed =
++                    ga2_nativemap::compose(shown.id, shown.width, shown.height, flip, DesktopUiTexture(), split);
++                if (composed != shown.id)
++                    shown = Texture2D{composed, shown.width, shown.height, 1, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8};
++            }
+             ps2_mouse::setFrame(s_small.data(), sw, sh);
+             // A wide (hor+) picture: eye 0 and the instance beside it, columns interleaved.
+             Texture2D joined{};
+@@ -798,6 +803,7 @@ static void UploadFrame(Texture2D &tex, Texture2D &shown, PS2Runtime *rt, uint32
+             return;
+         }
+         uint32_t w = 0u, h = 0u;
++        const auto hold = ga2_pgs::holdFrames(); // both eyes / halves of the same game frame
+         ga2_stereo::Setup setup;
+         // VR stereo: the right eye's frame goes to its own texture.
+         if (ga2_pgs::stereo())
+@@ -900,7 +906,7 @@ static void UploadFrame(Texture2D &tex, Texture2D &shown, PS2Runtime *rt, uint32
+                     s_pgsWidth = 2u * w;
+                 }
+             }
+-            if (!ga2_pgs::stereo() && !s_joinedShown.id)
++            if (!ga2_pgs::stereo() && !ga2_pgs::wideDetail())
+                 if (const unsigned composed = ga2_nativemap::compose(tex.id, tex.width, tex.height, flip, DesktopUiTexture(),
+                                                                      eye0Split);
+                     composed != tex.id)
+@@ -1526,7 +1532,8 @@ bool PS2Runtime::initialize(const char *title)
+             const int ssaa = std::atoi(std::getenv("GA2_PGS_SSAA") ? std::getenv("GA2_PGS_SSAA") : "1");
+             const float frameColumns = 640.0f * float(ssaa >= 16 ? 4 : ssaa >= 4 ? 2 : 1);
+             const float pictureColumns = std::min(mw, mh * aspect);
+-            const bool on = !(wide3d && *wide3d == '0') && aspect > 4.0f / 3.0f + 0.01f && pictureColumns > frameColumns * 1.1f;
++            // Not with "Battle map drawing: Fast": its native map is laid into one picture, not into both halves.
++            const bool on = !(wide3d && *wide3d == '0') && !ga2_native3d::desktopMap() && aspect > 4.0f / 3.0f + 0.01f && pictureColumns > frameColumns * 1.1f;
+ #if defined(_WIN32)
+             _putenv_s("GA2_PGS_WIDE_DETAIL", on ? "1" : "0");
+ #else
+@@ -2366,11 +2373,13 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
+     // this charge bounds straight-line call chains that have no local loop.
+     if (m_eeScheduler && m_eeScheduler->checkpointDue(EeScheduler::kGuestDispatchCycles))
+     {
++        m_guestUnwound = true;
+         return false;
+     }
+ 
+     if (!isCall)
+     {
++        m_guestUnwound = true;
+         if (!hasFunction(targetPc))
+         {
+             reportMissingFunction(rdram, ctx, targetPc, sourcePc, kind, debugName);
+@@ -2404,6 +2413,7 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
+ 
+     RecompiledFunction targetFn = lookupFunction(targetPc);
+     const uint32_t entryPc = ctx->pc;
++    m_guestUnwound = false;
+     targetFn(rdram, ctx, this);
+ 
+     if (isStopRequested() || ctx->pc == 0u)
+@@ -2411,8 +2421,15 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
+         return false;
+     }
+ 
++    // A replacement that leaves pc alone has returned. The same pc after an
++    // unwind (a checkpoint or a jump handed to the scheduler) is where the
++    // callee resumes: its own entry, when it recursed through another function
++    // or was cut at a loop whose head is the entry. Treating that as a return
++    // left the caller running with the callee's stack pointer and registers.
+     if (ctx->pc == entryPc)
+     {
++        if (m_guestUnwound)
++            return false;
+         ctx->pc = fallthroughPc;
+     }
+ 
+@@ -3300,7 +3317,10 @@ void PS2Runtime::postEeEvent(EeEvent event)
+ 
+ bool PS2Runtime::eeCheckpointDue(uint32_t cycles) noexcept
+ {
+-    return m_eeScheduler->checkpointDue(cycles);
++    if (!m_eeScheduler->checkpointDue(cycles))
++        return false;
++    m_guestUnwound = true;
++    return true;
+ }
+ 
+ [[noreturn]] void PS2Runtime::eeWaitVSyncTicks(uint32_t ticks, uint32_t resumePc)
+@@ -3619,7 +3639,7 @@ void PS2Runtime::run()
+         const float srcHeight = static_cast<float>(std::max<uint32_t>(1u, presentHeight));
+         // VR headset: both eyes first (paced by the headset); the window
+         // keeps the flat picture.
+-        if (ga2_vr::headsetRunning())
++        if (ga2_vr::headsetSession())
+             ga2_vr::renderHeadset(shownTex.id, shownTex.width, shownTex.height, srcWidth, srcHeight,
+                                   ga2_activity::wideFrame());
+         BeginDrawing();
+diff --git a/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp b/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp
+index f7c8efa..eee5819 100644
+--- a/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp
++++ b/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp
+@@ -117,10 +117,10 @@ namespace
+             {
+                 uint16_t packed;
+                 std::memcpy(&packed, src, sizeof(packed));
+-                v[0] = packed & 0x1Fu;
+-                v[1] = (packed >> 5) & 0x1Fu;
+-                v[2] = (packed >> 10) & 0x1Fu;
+-                v[3] = (packed >> 15) & 0x01u;
++                v[0] = (packed & 0x1Fu) << 3;
++                v[1] = ((packed >> 5) & 0x1Fu) << 3;
++                v[2] = ((packed >> 10) & 0x1Fu) << 3;
++                v[3] = ((packed >> 15) & 0x01u) << 7;
+             }
+             else
+             {
+@@ -331,10 +331,12 @@ void PS2Memory::processVIF0Data(const uint8_t *data, uint32_t sizeBytes)
+             const uint32_t writeVectorCount = (num == 0u) ? 256u : static_cast<uint32_t>(num);
+             uint32_t cl = vif0_regs.cycle & 0xFFu;
+             uint32_t wl = (vif0_regs.cycle >> 8) & 0xFFu;
++            if (cl == 0u && wl == 0u)
++                cl = wl = 1u; // STCYCL not sent yet
+             if (cl == 0u)
+                 cl = 1u;
+             if (wl == 0u)
+-                wl = 1u;
++                wl = 256u;
+             uint32_t sourceVectorCount = writeVectorCount;
+             if (cl < wl)
+             {
+@@ -728,10 +730,12 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
+             // STCYCL controls write cycles for UNPACK.
+             uint32_t cl = vif1_regs.cycle & 0xFFu;
+             uint32_t wl = (vif1_regs.cycle >> 8) & 0xFFu;
++            if (cl == 0u && wl == 0u)
++                cl = wl = 1u; // STCYCL not sent yet
+             if (cl == 0u)
+                 cl = 1u;
+             if (wl == 0u)
+-                wl = 1u;
++                wl = 256u;
+ 
+             uint32_t sourceVectorCount = writeVectorCount;
+             if (cl < wl)
+@@ -885,10 +889,10 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
+                         // V4-5: packed color-like format in a single 16-bit value.
+                         uint16_t packed = 0;
+                         std::memcpy(&packed, srcVec, sizeof(packed));
+-                        decompressed[0] = packed & 0x1Fu;
+-                        decompressed[1] = (packed >> 5) & 0x1Fu;
+-                        decompressed[2] = (packed >> 10) & 0x1Fu;
+-                        decompressed[3] = (packed >> 15) & 0x01u;
++                        decompressed[0] = (packed & 0x1Fu) << 3;
++                        decompressed[1] = ((packed >> 5) & 0x1Fu) << 3;
++                        decompressed[2] = ((packed >> 10) & 0x1Fu) << 3;
++                        decompressed[3] = ((packed >> 15) & 0x01u) << 7;
+                     }
+                     else
+                     {
+diff --git a/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp b/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
+index ae9d966..cae1013 100644
+--- a/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
++++ b/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
+@@ -257,6 +257,9 @@ void VU1Interpreter::commitReadyPipelinesSlow()
+         }
+     }
+ 
++    // A block of generated pairs can advance past two results at once: the one
++    // that became ready last is what P holds, whichever slot it is in.
++    uint64_t latest = 0;
+     for (ScalarPipelineEntry &entry : m_efu)
+     {
+         if (!entry.valid)
+@@ -265,7 +268,11 @@ void VU1Interpreter::commitReadyPipelinesSlow()
+             next = std::min(next, entry.readyCycle);
+         else
+         {
+-            m_state.p = entry.value;
++            if (entry.readyCycle >= latest)
++            {
++                latest = entry.readyCycle;
++                m_state.p = entry.value;
++            }
+             entry = {};
+         }
+     }
+@@ -1211,7 +1218,7 @@ struct VU1Interpreter::JitEntryTable
+ {
+     std::vector<JitProgram> chunks;
+     std::vector<uint8_t> facts; // per pair with a chunk: what it expects pending (kEntryMay*)
+-    std::vector<uint8_t> tried;
++    std::vector<uint8_t> tried; // 1: reached from an entry that was tried, 2: tried as an entry itself
+     bool readsStatus = false;
+     bool elidesFlags = false;
+ };
+@@ -1241,9 +1248,9 @@ VU1Interpreter::StepResult VU1Interpreter::runJitEntries(VU1Interpreter &vu, con
+     const uint32_t pairs = static_cast<uint32_t>(table.chunks.size());
+     auto resolve = [&](uint32_t entry) {
+         const ps2_vu1_reach::Program reached = ps2_vu1_reach::reach(a.vuCode, pairs, entry);
+-        table.tried[entry] = 1u;
+         for (uint32_t p : reached.pairs)
+-            table.tried[p] = 1u;
++            table.tried[p] = std::max<uint8_t>(table.tried[p], 1u);
++        table.tried[entry] = 2u;
+         const auto &registry = jitEntryRegistry();
+         const auto r = registry.find(reached.key);
+         if (r == registry.end() || r->second.entryPair != entry || (r->second.statusElided && table.readsStatus))
+@@ -1264,7 +1271,7 @@ VU1Interpreter::StepResult VU1Interpreter::runJitEntries(VU1Interpreter &vu, con
+ 
+     if (!vu.stepLoopHead(a))
+         return StepResult::Stop;
+-    for (;;)
++    for (bool runStart = true;; runStart = false)
+     {
+         const uint32_t pc = vu.m_state.pc;
+         JitProgram chunk = nullptr;
+@@ -1274,7 +1281,9 @@ VU1Interpreter::StepResult VU1Interpreter::runJitEntries(VU1Interpreter &vu, con
+         {
+             const uint32_t index = pc >> 3;
+             chunk = table.chunks[index];
+-            if (!chunk && !table.tried[index])
++            // A pair reached from an entry without a program can still be the
++            // entry of one: try it when a run starts there.
++            if (!chunk && (runStart ? table.tried[index] != 2u : table.tried[index] == 0u))
+             {
+                 resolve(index);
+                 chunk = table.chunks[index];
+diff --git a/ps2xTest/src/ps2_runtime_expansion_tests.cpp b/ps2xTest/src/ps2_runtime_expansion_tests.cpp
+index fd158bf..807155a 100644
+--- a/ps2xTest/src/ps2_runtime_expansion_tests.cpp
++++ b/ps2xTest/src/ps2_runtime_expansion_tests.cpp
+@@ -147,6 +147,37 @@ namespace
+         }
+     }
+ 
++    // A function cut at a loop whose head is its own entry: it resumes where it began.
++    void testGuestCutAtEntryHandler(uint8_t *, R5900Context *ctx, PS2Runtime *runtime)
++    {
++        runtime->eeScheduler().postEvent(EeEvent{EeEventType::ExternalWake, 999u, 999u});
++        if (runtime->eeCheckpointDue())
++            return;
++        ctx->pc = 0x2008u;
++    }
++
++    // Recursion through another function (0x3000 -> 0x3100 -> 0x3000), cut in the inner call.
++    int gGuestRecursionDepth = 0;
++    void testGuestRecursionInner(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
++    {
++        ctx->pc = 0x3108u;
++        if (!runtime->dispatchGuestBranch(ram, ctx, 0x3000u, 0x3100u, 0x3108u, PS2Runtime::GuestBranchKind::DirectCall, "B->A"))
++            return;
++        ctx->pc = getRegU32(ctx, 31);
++    }
++    void testGuestRecursionOuter(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
++    {
++        if (++gGuestRecursionDepth == 2)
++        {
++            testGuestCutAtEntryHandler(ram, ctx, runtime);
++            return;
++        }
++        ctx->pc = 0x3010u;
++        if (!runtime->dispatchGuestBranch(ram, ctx, 0x3100u, 0x3008u, 0x3010u, PS2Runtime::GuestBranchKind::DirectCall, "A->B"))
++            return;
++        ctx->pc = getRegU32(ctx, 31);
++    }
++
+     void testGuestBranchImplicitReturnHandler(uint8_t *, R5900Context *ctx, PS2Runtime *)
+     {
+         if (ctx)
+@@ -408,6 +439,33 @@ void register_ps2_runtime_expansion_tests()
+                      "callee should still execute normally");
+         });
+ 
++        tc.Run("a callee cut at its own entry has not returned", [](TestCase &t)
++        {
++            PS2Runtime runtime;
++            runtime.registerFunction(0x3000u, &testGuestCutAtEntryHandler);
++            R5900Context ctx{};
++            ctx.pc = 0x2000u;
++            t.IsFalse(runtime.dispatchGuestBranch(nullptr, &ctx, 0x3000u, 0x2000u, 0x2008u,
++                                                  PS2Runtime::GuestBranchKind::DirectCall, "cut"),
++                      "the caller must not go on after a callee that was cut");
++            t.Equals(ctx.pc, 0x3000u, "the callee resumes at its entry");
++        });
++
++        tc.Run("a cut in a recursion through another function reaches the outermost caller", [](TestCase &t)
++        {
++            PS2Runtime runtime;
++            runtime.registerFunction(0x3000u, &testGuestRecursionOuter);
++            runtime.registerFunction(0x3100u, &testGuestRecursionInner);
++            gGuestRecursionDepth = 0;
++            R5900Context ctx{};
++            ctx.pc = 0x2000u;
++            t.IsFalse(runtime.dispatchGuestBranch(nullptr, &ctx, 0x3000u, 0x2000u, 0x2008u,
++                                                  PS2Runtime::GuestBranchKind::DirectCall, "recursion"),
++                      "no caller up the chain may take the cut for a return");
++            t.Equals(gGuestRecursionDepth, 2, "both levels ran");
++            t.Equals(ctx.pc, 0x3000u, "the inner call resumes");
++        });
++
+         tc.Run("dispatchGuestBranch jump returns to central dispatcher without nesting", [](TestCase &t)
+         {
+             PS2Runtime runtime;
+diff --git a/ps2xTest/src/ps2_vu1_tests.cpp b/ps2xTest/src/ps2_vu1_tests.cpp
+index afe3d45..61b3d7f 100644
+--- a/ps2xTest/src/ps2_vu1_tests.cpp
++++ b/ps2xTest/src/ps2_vu1_tests.cpp
+@@ -312,6 +312,32 @@ void register_ps2_vu1_tests()
+                      "ITOF0 should convert negative fixed-point source bits");
+         });
+ 
++        tc.Run("MAX, MINI and ABS copy raw integers unchanged", [](TestCase &t)
++        {
++            const int32_t a[4] = {128, -5, 0x3F800000, int32_t(0x80000003u)};
++            const int32_t b[4] = {5, 128, 0x00000001, 0x00000000};
++            const int32_t greater[4] = {128, 128, 0x3F800000, 0x00000000};
++            const int32_t smaller[4] = {5, -5, 0x00000001, int32_t(0x80000003u)};
++            const int32_t absolute[4] = {128, 0x7FFFFFFB, 0x3F800000, 0x00000003};
++            const uint32_t uppers[3] = {makeVuUpper(0x2Bu, 0xFu, 2u, 1u, 3u), makeVuUpper(0x2Fu, 0xFu, 2u, 1u, 3u),
++                                        makeVuUpperSpecial(0x1Du, 0xFu, 3u, 1u)};
++            const int32_t *expected[3] = {greater, smaller, absolute};
++            for (int op = 0; op < 3; ++op)
++            {
++                Vu1Fixture fx;
++                t.IsTrue(fx.initialize(), "VU1 fixture should initialize");
++                writeVuInstructionPair(fx.code, 0u, 0u, uppers[op]);
++                VU1Interpreter vu1;
++                std::memcpy(vu1.state().vf[1], a, sizeof(a));
++                std::memcpy(vu1.state().vf[2], b, sizeof(b));
++                vu1.execute(fx.code, PS2_VU1_CODE_SIZE, fx.data, PS2_VU1_DATA_SIZE, fx.gs, &fx.mem, 0u, 0u, 0u, 4u);
++                int32_t out[4];
++                std::memcpy(out, vu1.state().vf[3], sizeof(out));
++                for (int lane = 0; lane < 4; ++lane)
++                    t.Equals(out[lane], expected[op][lane], "MAX/MINI/ABS must keep every bit of the chosen operand");
++            }
++        });
++
+         tc.Run("MTIR decodes fsf as a component selector", [](TestCase &t)
+         {
+             Vu1Fixture fx;
+-- 
+2.56.0
+

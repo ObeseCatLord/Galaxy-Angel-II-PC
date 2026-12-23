@@ -157,7 +157,7 @@ namespace ga2
                 {
                     std::ofstream out(temp, std::ios::binary | std::ios::trunc);
                     out.write(static_cast<const char *>(data), static_cast<std::streamsize>(size));
-                    out.flush();
+                    out.close();
                     if (!out) throw std::runtime_error("cannot write " + path.string());
                 }
                 std::filesystem::rename(temp, path);
@@ -401,8 +401,10 @@ namespace ga2
                     continue;
                 // A disc on a drive that is not attached right now stays in the
                 // library; it is only unavailable until the image is back.
-                disc.available = std::filesystem::exists(disc.image) && std::filesystem::exists(disc.manifest) &&
-                                 std::filesystem::exists(disc.elf);
+                // (Without exceptions: an image location that cannot be read must not empty the library.)
+                std::error_code missing;
+                disc.available = std::filesystem::exists(disc.image, missing) && std::filesystem::exists(disc.manifest, missing) &&
+                                 std::filesystem::exists(disc.elf, missing);
                 m_discs.push_back(std::move(disc));
             }
         }
@@ -451,6 +453,23 @@ namespace ga2
     {
         return std::all_of(entry.required.begin(), entry.required.end(),
                            [&](const char *id) { return disc(id).has_value(); });
+    }
+
+    std::string Library::identify(const std::filesystem::path &image)
+    {
+        try
+        {
+            Iso9660 iso(image);
+            const IsoFile *cnf = iso.find("/SYSTEM.CNF");
+            if (!cnf) return {};
+            const std::string bootPath = bootPathFromSystemCnf(iso.read(*cnf, 64u << 10));
+            for (const auto &candidate : knownDiscs())
+                if (equalFolded(bootPath, candidate.bootPath)) return candidate.id;
+        }
+        catch (const std::exception &)
+        {
+        }
+        return {};
     }
 
     std::string Library::import(const std::filesystem::path &imagePath, ImportProgress *progress)

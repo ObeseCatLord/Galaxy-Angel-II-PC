@@ -424,9 +424,13 @@ namespace inst
 #ifdef _WIN32
         SetFileAttributesW(stateDir(dir).c_str(), FILE_ATTRIBUTE_HIDDEN);
 #endif
-        const fs::path downloads = stateDir(dir) / "downloads", staging = stateDir(dir) / "staging", backup = stateDir(dir) / "backup";
+        const fs::path downloads = stateDir(dir) / "downloads", staging = stateDir(dir) / "staging";
+        // A folder of its own for every run: the copy of this program that an earlier run replaced cannot be deleted
+        // on Windows while it is running, and must not be in the way of the next one.
+        const fs::path backups = stateDir(dir) / "backup",
+                       backup = backups / std::to_string(std::chrono::system_clock::now().time_since_epoch().count());
         fs::remove_all(staging, error);
-        fs::remove_all(backup, error);
+        fs::remove_all(backups, error);
         // The unpacked copy goes whatever happens (a failure has put everything back by then).
         struct Cleanup
         {
@@ -436,7 +440,9 @@ namespace inst
             {
                 std::error_code ignored;
                 fs::remove_all(staging, ignored);
-                if (!keepBackup) fs::remove_all(backup, ignored);
+                if (keepBackup) return;
+                fs::remove_all(backup, ignored);
+                fs::remove(backup.parent_path(), ignored); // when empty
             }
         } cleanup{staging, backup};
 
@@ -562,7 +568,7 @@ namespace inst
         writeRecord(dir, manifest.version, files);
         progress.stage = Finished;
         fs::remove_all(staging, error);
-        fs::remove_all(backup, error); // a replaced running installer stays until the next run cleans it up
+        fs::remove_all(backups, error); // a replaced running installer stays until the next run cleans it up
         fs::remove_all(downloads, error);
         if (options.shortcuts) platform::createShortcuts(dir, manifest.version, folderSize(dir));
     }
@@ -597,7 +603,10 @@ namespace inst
             ++progress.done;
         }
         }
-        platform::removeShortcuts();
+        // Only this copy's: another folder's menu entries stay.
+        if (const auto entries = platform::shortcutInstallDir();
+            entries && (*entries == dir || fs::weakly_canonical(*entries, error) == fs::weakly_canonical(dir, error)))
+            platform::removeShortcuts();
         fs::remove_all(stateDir(dir), error);
         if (selfInside)
             platform::deleteAfterExit(dir, self);

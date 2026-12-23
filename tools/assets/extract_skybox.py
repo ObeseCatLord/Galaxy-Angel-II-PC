@@ -914,7 +914,7 @@ def write_sky(sky: Sky, out: Path, width: int, cube: int, log):
                 mapping='equirect: u=0.5 -> game +Z, u=0.75 -> +X, top -> game -Y (up); '
                         'cube: OpenGL axes, +x=game +X, +y=game -Y, +z=game -Z',
                 rotation_order=ROT_ORDER)
-    (d / f'{sky.name}.json').write_text(json.dumps(meta, ensure_ascii=False, indent=1))
+    (d / f'{sky.name}.json').write_text(json.dumps(meta, ensure_ascii=False, indent=1), encoding='utf-8')
     for k, (tex, src) in sky.textures.items():
         tdir = out / 'textures' / Path(src.split(':')[-1]).parent.name
         tdir.mkdir(parents=True, exist_ok=True)
@@ -934,6 +934,10 @@ def main(argv=None):
                     help='reproject an existing equirect PNG (SKY = its path) to a 640x448 4:3 game camera view: '
                          'YAW towards +X and PITCH up in degrees from game +Z, FOVV = vertical field of view')
     args = ap.parse_args(argv)
+    # Texture and stage names are Japanese: a console or log in another code page must not end the run.
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, 'reconfigure'):
+            stream.reconfigure(errors='backslashreplace')
     if Image is None:
         raise SystemExit('Pillow is required (pip install Pillow)')
     if args.view:

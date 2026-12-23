@@ -74,6 +74,8 @@ and run `ga2`.
 | Select (system menu) | Tab | Back | middle click |
 | L3 / R3 (stick clicks) | R / F | stick clicks | in battles: back / forward button (see below) |
 
+The keyboard and mouse work alongside a connected gamepad.
+
 Hold **Ctrl** to skip messages and press **Esc** to skip a movie (below). F11 or Alt+Enter switches fullscreen (Alt+Enter is not Circle). **F2** opens the settings menu, **F1** the cheat menu (see Options and Cheats).
 
 ### Skipping messages

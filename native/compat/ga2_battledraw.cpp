@@ -342,7 +342,7 @@ namespace
     template <size_t I>
     void meshDraw(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
     {
-        // The VR table shows the map, or the desktop renderer draws it: the map's 3D (the map model's grid and solids,
+        // The VR table shows the map (its own model of it, once loaded), or the desktop renderer draws it: the map's 3D (the map model's grid and solids,
         // the backdrop) is theirs to draw. The mesh draw only builds packets (it writes nothing back to the game's
         // objects): return as it would.
         const bool mapView = g_nativeMap && !ga2_settings::detailedBattle() && viewMode<I>(ram) == 0;
@@ -353,7 +353,7 @@ namespace
             g_publishedFlip = ga2_framepace::flips();
             publishMapFrame<I>(ram);
         }
-        if (mapView && (desktop || ga2_tablemode::active()))
+        if (mapView && (desktop || (ga2_tablemode::active() && ga2_native3d::tableReady())))
         {
             g_mapSkipped.fetch_add(1, std::memory_order_relaxed);
             SET_GPR_U32(ctx, 2, 1u);

@@ -1,0 +1,1237 @@
+From 3f56fd5f4ddf318ab7401f09bd5ad755eabcb421 Mon Sep 17 00:00:00 2001
+From: ObeseCatLord <6099645+ObeseCatLord@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 02:54:09 -0600
+Subject: [PATCH 204/204] VR sessions, battle stage loading, settings, movies
+ and gamepads
+
+Headset sessions that end or restart are handled, battle stages follow the files the game itself reads, a failed settings write keeps the old file, movies carry on when the audio device goes away, and the gamepad in use is found on any slot, with the keyboard working alongside.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ ps2xRuntime/include/runtime/ga2_gamepad.h   |  34 ++++
+ ps2xRuntime/include/runtime/ga2_native3d.h  |   3 +
+ ps2xRuntime/src/lib/battlevr/bvr_assets.cpp |  11 +-
+ ps2xRuntime/src/lib/battlevr/bvr_ships.cpp  | 129 +++++++++++----
+ ps2xRuntime/src/lib/battlevr/bvr_ships.h    |  14 +-
+ ps2xRuntime/src/lib/ga2_cheat_menu.cpp      |  21 +--
+ ps2xRuntime/src/lib/ga2_movie.cpp           |  42 ++++-
+ ps2xRuntime/src/lib/ga2_native3d.cpp        |   4 +
+ ps2xRuntime/src/lib/ga2_nativemap.cpp       |  20 +--
+ ps2xRuntime/src/lib/ga2_present.cpp         |   3 +
+ ps2xRuntime/src/lib/ga2_settings.cpp        |   5 +
+ ps2xRuntime/src/lib/ga2_settings_menu.cpp   |  18 +-
+ ps2xRuntime/src/lib/ga2_vr.cpp              | 174 ++++++++++++++++----
+ ps2xRuntime/src/lib/ga2_vr.h                |   4 +
+ ps2xRuntime/src/lib/ga2_vrguide.h           |  10 +-
+ ps2xRuntime/src/lib/ps2_disc_mount.cpp      |  46 ++++++
+ ps2xRuntime/src/lib/ps2_disc_mount.h        |  10 ++
+ ps2xRuntime/src/lib/ps2_pad.cpp             |  40 ++---
+ ps2xTest/src/ps2_disc_mount_tests.cpp       |  13 ++
+ 19 files changed, 472 insertions(+), 129 deletions(-)
+ create mode 100644 ps2xRuntime/include/runtime/ga2_gamepad.h
+
+diff --git a/ps2xRuntime/include/runtime/ga2_gamepad.h b/ps2xRuntime/include/runtime/ga2_gamepad.h
+new file mode 100644
+index 0000000..2d93d88
+--- /dev/null
++++ b/ps2xRuntime/include/runtime/ga2_gamepad.h
+@@ -0,0 +1,34 @@
++// Which gamepad is played with: raylib numbers controllers by connection slot, and the one in use need not be the
++// first (a receiver, a wheel or a pad that was reconnected can hold slot 0). The last one that did something wins.
++#pragma once
++
++#include "raylib.h"
++
++#include <cmath>
++
++namespace ga2_gamepad
++{
++    constexpr int kSlots = 4; // raylib's MAX_GAMEPADS
++
++    // Its slot; 0 when none is connected (raylib then reports it as not available). Main thread only.
++    inline int index()
++    {
++        static int current = 0;
++        const auto used = [](int slot) {
++            for (int button = GAMEPAD_BUTTON_LEFT_FACE_UP; button <= GAMEPAD_BUTTON_RIGHT_THUMB; ++button)
++                if (IsGamepadButtonPressed(slot, button))
++                    return true;
++            for (int axis = GAMEPAD_AXIS_LEFT_X; axis <= GAMEPAD_AXIS_RIGHT_Y; ++axis)
++                if (std::fabs(GetGamepadAxisMovement(slot, axis)) > 0.6f)
++                    return true;
++            return false;
++        };
++        const bool present = IsGamepadAvailable(current);
++        if (present && used(current))
++            return current;
++        for (int slot = 0; slot < kSlots; ++slot)
++            if (slot != current && IsGamepadAvailable(slot) && (!present || used(slot)))
++                return current = slot;
++        return present ? current : 0;
++    }
++}
+diff --git a/ps2xRuntime/include/runtime/ga2_native3d.h b/ps2xRuntime/include/runtime/ga2_native3d.h
+index 4c7bb37..560f1b3 100644
+--- a/ps2xRuntime/include/runtime/ga2_native3d.h
++++ b/ps2xRuntime/include/runtime/ga2_native3d.h
+@@ -50,4 +50,7 @@ namespace ga2_native3d
+     bool desktopMap();
+     void setReady(Scene scene, bool ready);
+     bool ready(Scene scene);
++    // The VR table draws the stage's map model itself (else the game's own map stays in its picture).
++    void setTableReady(bool ready);
++    bool tableReady();
+ }
+diff --git a/ps2xRuntime/src/lib/battlevr/bvr_assets.cpp b/ps2xRuntime/src/lib/battlevr/bvr_assets.cpp
+index 51e419c..d26628a 100644
+--- a/ps2xRuntime/src/lib/battlevr/bvr_assets.cpp
++++ b/ps2xRuntime/src/lib/battlevr/bvr_assets.cpp
+@@ -163,6 +163,9 @@ namespace bvr_assets
+             magic[i] = char(data[i] ^ 0x72);
+         const uint32_t usize = u32(data + 4);
+         out.clear();
++        // A flag byte and eight 2-byte references make at most 144 bytes of 17: more is a damaged header.
++        if (usize > uint64_t(size) * 9u)
++            return false;
+         if (std::memcmp(magic, "RAIB", 4) == 0)
+         {
+             if (size - 8 < usize)
+@@ -586,9 +589,13 @@ namespace bvr_assets
+                     printable = printable && d[o + i] >= 32 && d[o + i] < 127;
+                 if (!printable)
+                     break;
++                // A last chunk longer than the file holds only what is there.
+                 Chunk c{o, std::string(reinterpret_cast<const char *>(d + o), 4), u32(d + o + 4), u32(d + o + 8), u32(d + o + 12)};
++                const bool cut = c.size > end - o - 16;
++                if (cut)
++                    c.size = uint32_t(end - o - 16);
+                 out.push_back(c);
+-                if (c.size > end - o - 16)
++                if (cut)
+                     break;
+                 o += 16 + c.size;
+             }
+@@ -736,7 +743,7 @@ namespace bvr_assets
+         {
+             const Chunk &g = byTag.at("GEOG");
+             for (const Chunk &c : chunks(d, g.offset + 16 + g.size, g.offset + 16))
+-                geometries.push_back(vifBatches(dmaVif(d, c.offset + 48, std::min<size_t>(c.offset + 16 + c.size, n))));
++                geometries.push_back(c.offset + 48 > n ? std::vector<Batch>{} : vifBatches(dmaVif(d, c.offset + 48, std::min<size_t>(c.offset + 16 + c.size, n))));
+         }
+         for (const uint8_t *r : records("ATOM", 40))
+         {
+diff --git a/ps2xRuntime/src/lib/battlevr/bvr_ships.cpp b/ps2xRuntime/src/lib/battlevr/bvr_ships.cpp
+index dd16966..e3ee156 100644
+--- a/ps2xRuntime/src/lib/battlevr/bvr_ships.cpp
++++ b/ps2xRuntime/src/lib/battlevr/bvr_ships.cpp
+@@ -1,5 +1,9 @@
+ #include "bvr_ships.h"
+ 
++#include "../ps2_disc_mount.h"
++
++#include <algorithm>
++#include <exception>
+ #include <algorithm>
+ #include <atomic>
+ #include <cmath>
+@@ -165,7 +169,13 @@ namespace bvr_ships
+             std::map<int, std::shared_ptr<const bvr_assets::Texture>> icons; // by unit ID * 64 + expression
+             std::map<int, bool> iconRequested;
+             std::deque<int> queue;
+-            uint64_t generation = 0; // reset() bumps it: work for an old battle is dropped
++            uint64_t generation = 0; // a new battle bumps it: work for an old one is dropped
++            // Where each stage's table lies in the disc image (position, bytes), the last one the game read (-1: none
++            // seen) and how far the game's reads were looked through.
++            std::vector<std::pair<uint64_t, uint64_t>> stageBytes;
++            int readStage = -1;
++            uint64_t readSerial = 0;
++            bool readPending = false; // readStage was read and is not the one shown yet
+         };
+         Loader &loader()
+         {
+@@ -173,9 +183,8 @@ namespace bvr_ships
+             return l;
+         }
+ 
+-        void run()
++        void load(Loader &l)
+         {
+-            Loader &l = loader();
+             if (!l.archive.open(bvr_assets::mountedDisc()))
+             {
+                 std::fprintf(stderr, "[bvr] cannot read the disc's archives: no ship models\n");
+@@ -188,9 +197,27 @@ namespace bvr_ships
+                 if (bvr_assets::loadStage(l.archive, path, st))
+                     stages.push_back(std::move(st));
+             }
++            std::vector<std::pair<uint64_t, uint64_t>> stageBytes;
++            for (const bvr_assets::Stage &st : stages)
++            {
++                std::pair<uint64_t, uint64_t> bytes{0, 0};
++                ps2_disc::File file;
++                if (const bvr_assets::Entry *e = l.archive.find(st.path); e && ps2_disc::findFile(e->dat, file))
++                {
++                    uint64_t begin = 0;
++                    for (const ps2_disc::Extent &x : file.extents)
++                    {
++                        if (e->offset >= begin && e->offset < begin + x.size)
++                            bytes = {uint64_t(x.lba) * 2048u + (e->offset - begin), std::max<uint32_t>(e->packed ? e->packed : e->size, 1u)};
++                        begin += x.size;
++                    }
++                }
++                stageBytes.push_back(bytes);
++            }
+             {
+                 std::lock_guard<std::mutex> lock(l.mutex);
+                 l.stages = std::move(stages);
++                l.stageBytes = std::move(stageBytes);
+             }
+             l.isReady = true;
+             std::fprintf(stderr, "[bvr] %zu battle stages read from the disc\n", l.stages.size());
+@@ -275,6 +302,23 @@ namespace bvr_ships
+         }
+     }
+ 
++    namespace
++    {
++        // The loader thread. A damaged file must not end the game: that battle goes without its models.
++        void run()
++        {
++            Loader &l = loader();
++            try
++            {
++                load(l);
++            }
++            catch (const std::exception &e)
++            {
++                std::fprintf(stderr, "[bvr] reading the ship models failed (%s): none are shown\n", e.what());
++            }
++        }
++    }
++
+     void start()
+     {
+         Loader &l = loader();
+@@ -284,47 +328,66 @@ namespace bvr_ships
+ 
+     bool ready() { return loader().isReady.load(); }
+ 
+-    bool identify(const std::vector<SeenUnit> &units)
++    namespace
+     {
+-        Loader &l = loader();
+-        if (!l.isReady)
+-            return false;
+-        std::lock_guard<std::mutex> lock(l.mutex);
+-        if (l.stage >= 0)
+-            return true;
+-        l.stage = matchStage(l.stages, units);
+-        if (l.stage >= 0)
+-            std::fprintf(stderr, "[bvr] battle stage %s\n", l.stages[size_t(l.stage)].path.c_str());
+-        return l.stage >= 0;
++        void resetLocked(Loader &l)
++        {
++            l.stage = -1;
++            l.ships.clear();
++            l.requested.clear();
++            l.sky.reset();
++            l.skyRequested = false;
++            l.map.reset();
++            l.mapRequested = false;
++            l.icons.clear();
++            l.iconRequested.clear();
++            l.queue.clear();
++            ++l.generation;
++        }
++
++        bool stageFits(const bvr_assets::Stage &stage, const std::vector<SeenUnit> &units)
++        {
++            return std::all_of(units.begin(), units.end(), [&](const SeenUnit &u) { return stage.unit(u.id) != nullptr; });
++        }
+     }
+ 
+-    void reset()
++    bool update(const std::vector<SeenUnit> &units)
+     {
+         Loader &l = loader();
++        if (!l.isReady)
++            return false;
+         std::lock_guard<std::mutex> lock(l.mutex);
+-        l.stage = -1;
+-        l.ships.clear();
+-        l.requested.clear();
+-        l.sky.reset();
+-        l.skyRequested = false;
+-        l.map.reset();
+-        l.mapRequested = false;
+-        l.icons.clear();
+-        l.iconRequested.clear();
+-        l.queue.clear();
+-        ++l.generation;
++        // Which stage table did the game read last?
++        for (const ps2_disc::GameRead &r : ps2_disc::gameReadsSince(l.readSerial))
++        {
++            l.readSerial = r.serial;
++            for (size_t i = 0; i < l.stageBytes.size(); ++i)
++                if (l.stageBytes[i].second && r.position < l.stageBytes[i].first + l.stageBytes[i].second &&
++                    l.stageBytes[i].first < r.position + r.size)
++                    l.readStage = int(i), l.readPending = true;
++        }
++        if (units.empty())
++            return l.stage >= 0;
++        // (It stays pending until units fit it: at a battle's start there are none yet, or still the last battle's.)
++        const bool read = l.readStage >= 0 && stageFits(l.stages[size_t(l.readStage)], units);
++        if ((l.readPending && read) || (l.stage >= 0 && !stageFits(l.stages[size_t(l.stage)], units)))
++            resetLocked(l);
++        if (l.stage < 0)
++        {
++            l.readPending = l.readStage >= 0 && !read;
++            l.stage = read ? l.readStage : matchStage(l.stages, units);
++            if (l.stage >= 0)
++                std::fprintf(stderr, "[bvr] battle stage %s (%s)\n", l.stages[size_t(l.stage)].path.c_str(),
++                             read ? "read by the game" : "by its units' positions");
++        }
++        return l.stage >= 0;
+     }
+ 
+-    bool stageFits(const std::vector<int> &unitIds)
++    uint64_t battle()
+     {
+         Loader &l = loader();
+         std::lock_guard<std::mutex> lock(l.mutex);
+-        if (l.stage < 0)
+-            return true;
+-        for (int id : unitIds)
+-            if (!l.stages[size_t(l.stage)].unit(id))
+-                return false;
+-        return true;
++        return l.generation;
+     }
+ 
+     std::string stage()
+diff --git a/ps2xRuntime/src/lib/battlevr/bvr_ships.h b/ps2xRuntime/src/lib/battlevr/bvr_ships.h
+index 668f458..477e6aa 100644
+--- a/ps2xRuntime/src/lib/battlevr/bvr_ships.h
++++ b/ps2xRuntime/src/lib/battlevr/bvr_ships.h
+@@ -45,12 +45,14 @@ namespace bvr_ships
+     // Starts indexing the disc and reading every stage table, once.
+     void start();
+     bool ready(); // the stages are read
+-    // Identifies the stage from the units (sticks until reset()); true when known.
+-    bool identify(const std::vector<SeenUnit> &units);
+-    void reset();       // a new battle
+-    // Whether every unit ID exists in the identified stage (true when none is identified): a unit the stage does not
+-    // have means another battle.
+-    bool stageFits(const std::vector<int> &unitIds);
++    // Call with the live units while the map is shown: keeps the stage the current one; true when it is known.
++    // The stage is the one whose stage.tbl the game read from the disc last (each battle loads its own). When that is
++    // not known or does not have these units, it is identified by the units' start positions, and dropped when a unit
++    // appears that it does not have.
++    bool update(const std::vector<SeenUnit> &units);
++    // Counts the battles seen (another stage, or the same one loaded again): what was kept for an earlier number
++    // (headings, GPU copies of meshes) belongs to a battle that is over.
++    uint64_t battle();
+     std::string stage(); // the identified stage's path, or empty
+     // The ship of a unit ID of the identified stage: null while it loads (it is queued on the first call) or when
+     // the unit has no model.
+diff --git a/ps2xRuntime/src/lib/ga2_cheat_menu.cpp b/ps2xRuntime/src/lib/ga2_cheat_menu.cpp
+index 3f72921..8c4390f 100644
+--- a/ps2xRuntime/src/lib/ga2_cheat_menu.cpp
++++ b/ps2xRuntime/src/lib/ga2_cheat_menu.cpp
+@@ -1,3 +1,4 @@
++#include "runtime/ga2_gamepad.h"
+ #include "ga2_cheat_menu.h"
+ #include "ga2_settings_menu.h"
+ #include "ga2_vr.h"
+@@ -73,11 +74,11 @@ namespace ga2_cheat_menu
+             // VR controllers: stick clicks, Circle, Cross, D-pad up / down.
+             if (ga2_vr::padState().buttons & (kVrL3 | kVrR3 | kVrCircle | kVrCross | kVrUp | kVrDown | kVrLeft | kVrRight))
+                 return true;
+-            if (IsGamepadAvailable(0))
++            if (IsGamepadAvailable(ga2_gamepad::index()))
+                 for (int button : {GAMEPAD_BUTTON_LEFT_THUMB, GAMEPAD_BUTTON_RIGHT_THUMB, GAMEPAD_BUTTON_RIGHT_FACE_DOWN,
+                                    GAMEPAD_BUTTON_RIGHT_FACE_RIGHT, GAMEPAD_BUTTON_LEFT_FACE_UP, GAMEPAD_BUTTON_LEFT_FACE_DOWN,
+                                    GAMEPAD_BUTTON_LEFT_FACE_LEFT, GAMEPAD_BUTTON_LEFT_FACE_RIGHT})
+-                    if (IsGamepadButtonDown(0, button))
++                    if (IsGamepadButtonDown(ga2_gamepad::index(), button))
+                         return true;
+             return false;
+         }
+@@ -160,8 +161,8 @@ namespace ga2_cheat_menu
+         if (g_swallow && !menuInputHeld())
+             g_swallow = false;
+         const bool cheats = ga2_cheats::state().available.load();
+-        const bool padToggle = IsGamepadAvailable(0) && IsGamepadButtonDown(0, GAMEPAD_BUTTON_LEFT_THUMB) &&
+-                               IsGamepadButtonPressed(0, GAMEPAD_BUTTON_RIGHT_THUMB);
++        const bool padToggle = IsGamepadAvailable(ga2_gamepad::index()) && IsGamepadButtonDown(ga2_gamepad::index(), GAMEPAD_BUTTON_LEFT_THUMB) &&
++                               IsGamepadButtonPressed(ga2_gamepad::index(), GAMEPAD_BUTTON_RIGHT_THUMB);
+         // VR controllers act as a gamepad: both stick clicks open and close it, D-pad up /
+         // down move, Circle chooses, Cross closes.
+         const uint16_t vr = ga2_vr::padState().buttons;
+@@ -195,24 +196,24 @@ namespace ga2_cheat_menu
+         // Esc and Backspace belong to the number being typed on the settings page (drop it / delete a digit).
+         const bool typing = g_page == Page::Settings && ga2_settings_menu::editing();
+         const bool back = (!typing && (IsKeyPressed(KEY_ESCAPE) || IsKeyPressed(KEY_BACKSPACE))) ||
+-                          IsGamepadButtonPressed(0, GAMEPAD_BUTTON_RIGHT_FACE_DOWN) || vrPressed(kVrCross);
++                          IsGamepadButtonPressed(ga2_gamepad::index(), GAMEPAD_BUTTON_RIGHT_FACE_DOWN) || vrPressed(kVrCross);
+         if (back)
+         {
+             close();
+             return;
+         }
+-        const bool up = keyStep(KEY_UP) || IsGamepadButtonPressed(0, GAMEPAD_BUTTON_LEFT_FACE_UP) || vrPressed(kVrUp);
+-        const bool down = keyStep(KEY_DOWN) || IsGamepadButtonPressed(0, GAMEPAD_BUTTON_LEFT_FACE_DOWN) || vrPressed(kVrDown);
++        const bool up = keyStep(KEY_UP) || IsGamepadButtonPressed(ga2_gamepad::index(), GAMEPAD_BUTTON_LEFT_FACE_UP) || vrPressed(kVrUp);
++        const bool down = keyStep(KEY_DOWN) || IsGamepadButtonPressed(ga2_gamepad::index(), GAMEPAD_BUTTON_LEFT_FACE_DOWN) || vrPressed(kVrDown);
+         const bool confirm = IsKeyPressed(KEY_ENTER) || IsKeyPressed(KEY_KP_ENTER) || IsKeyPressed(KEY_SPACE) ||
+-                             IsGamepadButtonPressed(0, GAMEPAD_BUTTON_RIGHT_FACE_RIGHT) || vrPressed(kVrCircle);
++                             IsGamepadButtonPressed(ga2_gamepad::index(), GAMEPAD_BUTTON_RIGHT_FACE_RIGHT) || vrPressed(kVrCircle);
+         const Vector2 mouse = GetMousePosition();
+         if (g_page == Page::Settings)
+         {
+             ga2_settings_menu::Input in;
+             in.up = up;
+             in.down = down;
+-            in.left = keyStep(KEY_LEFT) || IsGamepadButtonPressed(0, GAMEPAD_BUTTON_LEFT_FACE_LEFT) || vrPressed(kVrLeft);
+-            in.right = keyStep(KEY_RIGHT) || IsGamepadButtonPressed(0, GAMEPAD_BUTTON_LEFT_FACE_RIGHT) || vrPressed(kVrRight);
++            in.left = keyStep(KEY_LEFT) || IsGamepadButtonPressed(ga2_gamepad::index(), GAMEPAD_BUTTON_LEFT_FACE_LEFT) || vrPressed(kVrLeft);
++            in.right = keyStep(KEY_RIGHT) || IsGamepadButtonPressed(ga2_gamepad::index(), GAMEPAD_BUTTON_LEFT_FACE_RIGHT) || vrPressed(kVrRight);
+             in.confirm = confirm;
+             in.prev = IsKeyPressed(KEY_PAGE_UP);
+             in.next = IsKeyPressed(KEY_PAGE_DOWN);
+diff --git a/ps2xRuntime/src/lib/ga2_movie.cpp b/ps2xRuntime/src/lib/ga2_movie.cpp
+index a9c747d..7acd220 100644
+--- a/ps2xRuntime/src/lib/ga2_movie.cpp
++++ b/ps2xRuntime/src/lib/ga2_movie.cpp
+@@ -222,16 +222,24 @@ namespace ga2_movie
+             int shownIndex = -1;
+             uint64_t samplesPlayed = 0;    // movie samples (per channel) the audio callback consumed
+             std::atomic<bool> audioRunning{false};
++            std::chrono::steady_clock::time_point lastMix{}; // the audio callback's last visit
++            uint64_t missed = 0;           // samples (interleaved) whose time passed before they were decoded: skipped
+             std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+             bool started = false;          // the first picture is up (the clock starts there)
+ 
++            static constexpr double kAudioGap = 0.25; // longer than any device's buffer
++
+             // Seconds since the first picture: the audio's position while audio plays, else the wall clock.
+             double clock()
+             {
+                 if (!started)
+                     return 0.0;
+                 if (audioRunning.load(std::memory_order_relaxed))
+-                    return double(samplesPlayed) / 48000.0;
++                {
++                    // An audio device that went away stops calling back: the movie runs on by the wall clock.
++                    const double silent = std::chrono::duration<double>(std::chrono::steady_clock::now() - lastMix).count();
++                    return double(samplesPlayed) / 48000.0 + (silent > kAudioGap ? silent : 0.0);
++                }
+                 return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+             }
+ 
+@@ -298,7 +306,11 @@ namespace ga2_movie
+                 while (!stop.load() && avcodec_receive_frame(ctx, frame) == 0)
+                     deliver(frame);
+             };
++            std::vector<uint8_t> padded; // FFmpeg may read a little past the end of its input
+             auto video = [&](const uint8_t *data, size_t size) {
++                padded.assign(data, data + size);
++                padded.resize(size + AV_INPUT_BUFFER_PADDING_SIZE, 0);
++                data = padded.data();
+                 while (size > 0 && !stop.load())
+                 {
+                     uint8_t *out = nullptr;
+@@ -340,7 +352,10 @@ namespace ga2_movie
+                 }
+                 pcm.erase(pcm.begin(), pcm.begin() + ptrdiff_t(blocks * pair));
+                 std::lock_guard lock(mutex);
+-                audio.insert(audio.end(), samples.begin(), samples.end());
++                // What should have been heard already is skipped, or the sound would stay late after a stall.
++                const size_t late = size_t(std::min<uint64_t>(missed, samples.size()));
++                missed -= late;
++                audio.insert(audio.end(), samples.begin() + ptrdiff_t(late), samples.end());
+             };
+ 
+             // MPEG-PS demux (pack 0xBA, system header 0xBB, PES 0xE0 video / 0xBD audio / others skipped).
+@@ -348,9 +363,9 @@ namespace ga2_movie
+             uint64_t readPos = 0;
+             size_t pos = 0;
+             auto need = [&](size_t n) {
+-                while (buf.size() - pos < n && readPos < source.size)
++                while ((pos > buf.size() || buf.size() - pos < n) && readPos < source.size)
+                 {
+-                    if (pos > (1u << 20))
++                    if (pos > (1u << 20) && pos <= buf.size())
+                     {
+                         buf.erase(buf.begin(), buf.begin() + ptrdiff_t(pos));
+                         pos = 0;
+@@ -368,7 +383,7 @@ namespace ga2_movie
+                     }
+                     readPos += chunk;
+                 }
+-                return buf.size() - pos >= n;
++                return pos <= buf.size() && buf.size() - pos >= n;
+             };
+             while (!failed && !stop.load() && need(4))
+             {
+@@ -386,7 +401,7 @@ namespace ga2_movie
+                     if (!need(14))
+                         break;
+                     d = buf.data() + pos;
+-                    pos += 14 + (d[13] & 7);
++                    pos += 14 + (d[13] & 7); // (need() checks that the stuffing is there)
+                     continue;
+                 }
+                 if (id < 0xBB)
+@@ -729,7 +744,18 @@ namespace ga2_movie
+         std::lock_guard lock(p->mutex);
+         if (!p->started)
+             return;
+-        p->audioRunning.store(true, std::memory_order_relaxed);
++        const auto now = std::chrono::steady_clock::now();
++        if (p->audioRunning.exchange(true, std::memory_order_relaxed))
++            // The device is back after a gap the wall clock bridged: the sound of that time is over.
++            if (const double silent = std::chrono::duration<double>(now - p->lastMix).count(); silent > Player::kAudioGap)
++            {
++                const uint64_t gap = uint64_t(silent * 48000.0);
++                const size_t skip = size_t(std::min<uint64_t>(gap * 2, p->audio.size()));
++                p->audio.erase(p->audio.begin(), p->audio.begin() + ptrdiff_t(skip));
++                p->missed += gap * 2 - skip;
++                p->samplesPlayed += gap;
++            }
++        p->lastMix = now;
+         const size_t n = std::min(output.size(), p->audio.size());
+         for (size_t i = 0; i < n; ++i)
+         {
+@@ -739,5 +765,7 @@ namespace ga2_movie
+         p->audio.erase(p->audio.begin(), p->audio.begin() + ptrdiff_t(n));
+         // The clock moves with the device even when the movie's audio ran out (it ends after the picture).
+         p->samplesPlayed += output.size() / 2;
++        if (!p->demuxDone)
++            p->missed += output.size() - n;
+     }
+ }
+diff --git a/ps2xRuntime/src/lib/ga2_native3d.cpp b/ps2xRuntime/src/lib/ga2_native3d.cpp
+index 6fda354..7a57fb9 100644
+--- a/ps2xRuntime/src/lib/ga2_native3d.cpp
++++ b/ps2xRuntime/src/lib/ga2_native3d.cpp
+@@ -16,6 +16,7 @@ namespace ga2_native3d
+         size_t g_next = 0;
+         uint64_t g_serial = 0;
+         std::atomic<bool> g_ready[2] = {false, false};
++        std::atomic<bool> g_tableReady{false};
+     }
+ 
+     void publish(const Frame &frame)
+@@ -73,6 +74,9 @@ namespace ga2_native3d
+             g_ready[i].store(ready, std::memory_order_relaxed);
+     }
+ 
++    void setTableReady(bool ready) { g_tableReady.store(ready, std::memory_order_relaxed); }
++    bool tableReady() { return g_tableReady.load(std::memory_order_relaxed); }
++
+     bool ready(Scene scene)
+     {
+         const size_t i = static_cast<size_t>(scene);
+diff --git a/ps2xRuntime/src/lib/ga2_nativemap.cpp b/ps2xRuntime/src/lib/ga2_nativemap.cpp
+index bfc5063..e354a3d 100644
+--- a/ps2xRuntime/src/lib/ga2_nativemap.cpp
++++ b/ps2xRuntime/src/lib/ga2_nativemap.cpp
+@@ -351,22 +351,16 @@ void main()
+             ga2_native3d::setReady(ga2_native3d::Scene::BattleMap, false);
+             return split && ui ? overlay(scene, w, h, ui) : scene;
+         }
+-        // The stage: identified from the units as the VR table does (and dropped when a unit does not belong to it).
++        // The stage: identified from the units as the VR table does (bvr_ships::update).
+         bvr_ships::start();
+         {
+-            std::vector<int> ids(f.unitIds, f.unitIds + f.unitCount);
+-            if (!bvr_ships::stage().empty() && !bvr_ships::stageFits(ids))
+-            {
+-                bvr_ships::reset();
++            const uint64_t before = bvr_ships::battle();
++            std::vector<bvr_ships::SeenUnit> seen;
++            for (int n = 0; n < f.unitCount; ++n)
++                seen.push_back({f.unitIds[n], f.unitX[n], f.unitZ[n]});
++            bvr_ships::update(seen);
++            if (bvr_ships::battle() != before)
+                 ga2_native3d::setReady(ga2_native3d::Scene::BattleMap, false);
+-            }
+-            if (bvr_ships::stage().empty())
+-            {
+-                std::vector<bvr_ships::SeenUnit> seen;
+-                for (int n = 0; n < f.unitCount; ++n)
+-                    seen.push_back({f.unitIds[n], f.unitX[n], f.unitZ[n]});
+-                bvr_ships::identify(seen);
+-            }
+         }
+         const std::shared_ptr<const bvr_ships::Mesh> map = bvr_ships::mapModel(), sky = bvr_ships::stageSky();
+         if (!map || !init())
+diff --git a/ps2xRuntime/src/lib/ga2_present.cpp b/ps2xRuntime/src/lib/ga2_present.cpp
+index 8255125..bd0e2d8 100644
+--- a/ps2xRuntime/src/lib/ga2_present.cpp
++++ b/ps2xRuntime/src/lib/ga2_present.cpp
+@@ -927,6 +927,9 @@ vec4 hook() {
+             const int kind = hq ? 1 : 0;
+             if (g_layerChainKind != kind)
+             {
++                for (auto &chain : g_layerChain)
++                    if (chain)
++                        chain->release();
+                 g_layerChain[0] = layerChain(hq);
+                 g_layerChain[1] = layerChain(hq);
+                 g_layerChainKind = kind;
+diff --git a/ps2xRuntime/src/lib/ga2_settings.cpp b/ps2xRuntime/src/lib/ga2_settings.cpp
+index d42a2df..fcbf4a6 100644
+--- a/ps2xRuntime/src/lib/ga2_settings.cpp
++++ b/ps2xRuntime/src/lib/ga2_settings.cpp
+@@ -332,8 +332,13 @@ namespace ga2_settings
+             std::ofstream out(temporary, std::ios::trunc);
+             for (const std::string &line : lines)
+                 out << line << '\n';
++            out.close(); // a full disk shows only once everything is written out
+             if (!out)
++            {
++                std::fprintf(stderr, "[settings] cannot write %s (is the disk full?)\n", temporary.string().c_str());
++                std::filesystem::remove(temporary, error);
+                 return false;
++            }
+         }
+         std::filesystem::rename(temporary, file, error);
+         if (error)
+diff --git a/ps2xRuntime/src/lib/ga2_settings_menu.cpp b/ps2xRuntime/src/lib/ga2_settings_menu.cpp
+index b41bbe6..f15fd4d 100644
+--- a/ps2xRuntime/src/lib/ga2_settings_menu.cpp
++++ b/ps2xRuntime/src/lib/ga2_settings_menu.cpp
+@@ -10,6 +10,8 @@
+ #include "raylib.h"
+ #include "runtime/ga2_ui_font.h"
+ 
++#include <cstdlib>
++#include <cstring>
+ #include <algorithm>
+ #include <cmath>
+ #include <cstdio>
+@@ -35,7 +37,7 @@ namespace ga2_settings_menu
+         int shownChoice(Key key)
+         {
+             if (key == ga2_options::Fullscreen)
+-                return fullscreenNow() ? 1 : 0;
++                return ga2_options::choiceIndex(ga2_options::Fullscreen, fullscreenNow() ? "1" : "0");
+             return ga2_settings::get(key);
+         }
+ 
+@@ -120,7 +122,7 @@ namespace ga2_settings_menu
+             const char *why = nullptr;
+             const bool now = ga2_settings::takesEffectNow(key, choice, ga2_options::carryNumber(option, before, choice, ga2_settings::number(key)), &why);
+             ga2_settings::set(key, choice);
+-            if (key == ga2_options::Fullscreen && fullscreenNow() != (choice == 1))
++            if (key == ga2_options::Fullscreen && fullscreenNow() != (choice == ga2_options::choiceIndex(ga2_options::Fullscreen, "1")))
+                 ToggleBorderlessWindowed();
+             applied(key, now, why);
+         }
+@@ -165,6 +167,12 @@ namespace ga2_settings_menu
+         }
+ 
+         // One line about the selected row beyond its help text: what applies when, and what the setting needs.
++        bool nativeResolution()
++        {
++            const char *samples = std::getenv("GA2_PGS_SSAA"); // Automatic is resolved into it at the start
++            return !samples || std::atoi(samples) < 4;
++        }
++
+         std::string context(Key key)
+         {
+             char text[200];
+@@ -194,13 +202,13 @@ namespace ga2_settings_menu
+                 return prefix + text;
+             }
+             case ga2_options::Sides:
+-                if (ga2_settings::get(key) == 2 && ga2_present::skyboxMissing())
++                if (std::strcmp(ga2_settings::value(key), "skybox") == 0 && ga2_present::skyboxMissing())
+                     return "No skybox picture yet (the launcher extracts it from your discs): sides stay black.";
+                 return "";
+             case ga2_options::Widescreen3d:
+                 if (ga2_vr::headsetRunning())
+                     return "Not used in VR (the headset's view replaces it).";
+-                if (ga2_settings::get(ga2_options::Aspect) == 3)
++                if (std::strcmp(ga2_settings::value(ga2_options::Aspect), "4:3") == 0)
+                     return "Needs a wider screen shape than 4:3.";
+                 return "";
+             case ga2_options::Filter:
+@@ -208,7 +216,7 @@ namespace ga2_settings_menu
+             case ga2_options::Deband:
+                 return ga2_vr::headsetRunning() ? "The window's picture is debanded; the headset's images are not." : "";
+             case ga2_options::SharpText:
+-                if (ga2_settings::get(key) == 0 && ga2_settings::started(ga2_options::Resolution) == 0)
++                if (std::strcmp(ga2_settings::value(key), "auto") == 0 && nativeResolution())
+                     return "This run is at native resolution: Automatic leaves the text as it is (On draws the letters at 2x).";
+                 return "";
+             case ga2_options::DumpTextures:
+diff --git a/ps2xRuntime/src/lib/ga2_vr.cpp b/ps2xRuntime/src/lib/ga2_vr.cpp
+index de4bf2d..fe40354 100644
+--- a/ps2xRuntime/src/lib/ga2_vr.cpp
++++ b/ps2xRuntime/src/lib/ga2_vr.cpp
+@@ -15,6 +15,7 @@
+ #include "runtime/ga2_activity.h"
+ #include "runtime/ga2_framepace.h"
+ #include "runtime/gs/gs_pgs.h"
++#include "runtime/ga2_native3d.h"
+ #include "battlevr/bvr_ships.h"
+ #include "battlevr/bvr_hands.h"
+ 
+@@ -1285,6 +1286,7 @@ void main()
+                 double at = -1.0;     // when the heading last changed
+             };
+             std::map<int, Heading> headings; // by unit ID
++            uint64_t battle = 0; // bvr_ships::battle() of what is kept here
+             double lastActive = -1.0;
+             double lastMatchLog = -100.0;
+         } g_shipGl;
+@@ -1341,6 +1343,22 @@ void main()
+             g_maxHp.clear();
+         }
+ 
++        void dropShips()
++        {
++            for (auto &[mesh, ship] : g_shipGl.ships)
++            {
++                for (const GLuint id : ship.textures)
++                    glDeleteTextures(1, &id);
++                for (const GlShip::Part &p : ship.parts)
++                {
++                    glDeleteVertexArrays(1, &p.vao);
++                    glDeleteBuffers(1, &p.vbo);
++                    glDeleteBuffers(1, &p.ibo);
++                }
++            }
++            g_shipGl.ships.clear();
++        }
++
+         GlShip &glShip(const std::shared_ptr<const bvr_ships::Mesh> &mesh)
+         {
+             auto it = g_shipGl.ships.find(mesh.get());
+@@ -1423,26 +1441,22 @@ void main()
+             if (!on)
+                 return;
+             bvr_ships::start();
+-            // A new battle: a unit the identified stage does not have, or the table away for minutes (the other views,
+-            // pauses and cut-ins of one battle keep the stage, which could not be identified again mid-battle).
++            g_shipGl.lastActive = time;
++            std::vector<bvr_ships::SeenUnit> seen;
++            for (int n = 0; n < st.unitCount; ++n)
++                seen.push_back({st.units[n].id, st.units[n].x * 1000.0f, st.units[n].z * 1000.0f});
++            const bool known = bvr_ships::update(seen);
++            // A new battle: what was kept for the last one goes, its models' GPU copies too.
++            if (const uint64_t battle = bvr_ships::battle(); battle != g_shipGl.battle)
+             {
+-                std::vector<int> ids;
+-                for (int n = 0; n < st.unitCount; ++n)
+-                    ids.push_back(st.units[n].id);
+-                if ((g_shipGl.lastActive >= 0.0 && time - g_shipGl.lastActive > 300.0) || !bvr_ships::stageFits(ids))
+-                {
+-                    bvr_ships::reset();
+-                    g_shipGl.headings.clear();
+-                    dropIconArt();
+-                }
++                g_shipGl.battle = battle;
++                g_shipGl.headings.clear();
++                dropIconArt();
++                dropShips();
+             }
+-            g_shipGl.lastActive = time;
+-            if (bvr_ships::stage().empty())
++            if (!known)
+             {
+-                std::vector<bvr_ships::SeenUnit> seen;
+-                for (int n = 0; n < st.unitCount; ++n)
+-                    seen.push_back({st.units[n].id, st.units[n].x * 1000.0f, st.units[n].z * 1000.0f});
+-                if (!bvr_ships::identify(seen) && bvr_ships::ready() && time - g_shipGl.lastMatchLog > 5.0)
++                if (bvr_ships::ready() && time - g_shipGl.lastMatchLog > 5.0)
+                 {
+                     g_shipGl.lastMatchLog = time;
+                     std::string line;
+@@ -1581,13 +1595,19 @@ void main()
+ 
+         struct MapGl
+         {
+-            const void *mesh = nullptr;
++            std::shared_ptr<const bvr_ships::Mesh> mesh; // held: a new battle's model cannot get the same address
+             GLuint program = 0, vao = 0, vbo = 0, lineEbo = 0, triEbo = 0;
+             GLsizei lines = 0, tris = 0;
+         } g_mapGl;
+ 
+         void drawMapModel(const M4 &viewProj, const ga2_battletable::State &st, const ga2_battletable::Pose &pose)
+         {
++            // The game thread reads this at any time: written once, when it is known.
++            struct Ready
++            {
++                bool value = false;
++                ~Ready() { ga2_native3d::setTableReady(value); }
++            } ready;
+             static const bool on = [] {
+                 const char *v = std::getenv("GA2_NATIVE_MAP");
+                 return !(v && *v == '0');
+@@ -1600,7 +1620,7 @@ void main()
+             MapGl &g = g_mapGl;
+             if (!g.program)
+                 g.program = compile(kMapVs, kMapFs, "map model");
+-            if (g.mesh != mesh.get())
++            if (g.mesh != mesh)
+             {
+                 // One buffer for every part (12 floats a vertex: pos, uv, colour, normal), line and triangle indices.
+                 std::vector<float> verts;
+@@ -1635,9 +1655,10 @@ void main()
+                 glBufferData(GL_ELEMENT_ARRAY_BUFFER, GLsizeiptr(tris.size() * sizeof(uint32_t)), tris.data(), GL_STATIC_DRAW);
+                 glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+                 g.lines = GLsizei(lines.size()), g.tris = GLsizei(tris.size());
+-                g.mesh = mesh.get();
++                g.mesh = mesh;
+                 std::fprintf(stderr, "[bvr] map model on the table: %d line segments, %d triangles\n", g.lines / 2, g.tris / 3);
+             }
++            ready.value = g.program != 0;
+             // Map (x, y down, z) -> play space: the table's own map transform (turned and scaled), 3 mm over the glass.
+             // Heights flattened (15 % by default, GA2_MAP_HEIGHT): the play area's posts and the obstacle solids span
+             // +-4 map units, a fifth of the stage's width, and at true scale stood over the units like walls.
+@@ -2706,6 +2727,8 @@ void main()
+             XrSpace local = XR_NULL_HANDLE, view = XR_NULL_HANDLE;
+             XrSessionState state = XR_SESSION_STATE_UNKNOWN;
+             bool running = false;
++            bool ended = false;     // for good: the game goes on on the monitor
++            XrTime spaceChangeAt = 0; // the headset's own recentre applies then (0: none pending)
+             struct Eye
+             {
+                 XrSwapchain swapchain = XR_NULL_HANDLE;
+@@ -3409,11 +3432,24 @@ void main()
+             return createActions() && createSwapchains();
+         }
+ 
++        void leaveHeadset(const char *why, bool ended); // below
++
++        // A call that cannot succeed again: the session is over, whatever events say.
++        bool sessionLost(XrResult result)
++        {
++            return result == XR_ERROR_SESSION_LOST || result == XR_ERROR_INSTANCE_LOST;
++        }
++
+         void pollEvents()
+         {
+             XrEventDataBuffer event{XR_TYPE_EVENT_DATA_BUFFER};
+-            while (xr.xrPollEvent(g_xr.instance, &event) == XR_SUCCESS)
++            for (;;)
+             {
++                const XrResult polled = xr.xrPollEvent(g_xr.instance, &event);
++                if (sessionLost(polled))
++                    leaveHeadset("the VR runtime is gone", true);
++                if (polled != XR_SUCCESS)
++                    break;
+                 if (event.type == XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED)
+                 {
+                     const auto &changed = *reinterpret_cast<XrEventDataSessionStateChanged *>(&event);
+@@ -3423,19 +3459,28 @@ void main()
+                         XrSessionBeginInfo begin{XR_TYPE_SESSION_BEGIN_INFO};
+                         begin.primaryViewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
+                         g_xr.running = check(xr.xrBeginSession(g_xr.session, &begin), "xrBeginSession");
++                        SetTargetFPS(0); // xrWaitFrame paces the loop
+                         std::fprintf(stderr, "[vr] session running\n");
+                     }
+                     else if (changed.state == XR_SESSION_STATE_STOPPING)
+                     {
+                         xr.xrEndSession(g_xr.session);
+-                        g_xr.running = false;
++                        leaveHeadset("stopped by the headset", false);
+                     }
+                     else if (changed.state == XR_SESSION_STATE_EXITING || changed.state == XR_SESSION_STATE_LOSS_PENDING)
+                     {
+-                        g_xr.running = false;
+-                        std::fprintf(stderr, "[vr] session ended; continuing on the monitor\n");
++                        leaveHeadset(changed.state == XR_SESSION_STATE_EXITING ? "closed from the headset" : "lost", true);
+                     }
+                 }
++                else if (event.type == XR_TYPE_EVENT_DATA_INSTANCE_LOSS_PENDING)
++                    leaveHeadset("the VR runtime is closing", true);
++                else if (event.type == XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING)
++                {
++                    // The headset's own recentre moves the space ours is relative to: recentre again once it applies.
++                    const auto &e = reinterpret_cast<const XrEventDataReferenceSpaceChangePending &>(event);
++                    if (e.referenceSpaceType == XR_REFERENCE_SPACE_TYPE_LOCAL)
++                        g_xr.spaceChangeAt = std::max<XrTime>(e.changeTime, 1);
++                }
+                 else if (event.type == XR_TYPE_EVENT_DATA_DISPLAY_REFRESH_RATE_CHANGED_FB)
+                 {
+                     // The runtime changed the headset's rate (the user's setting): the game's cap follows at once.
+@@ -3542,6 +3587,33 @@ void main()
+             publishInputCancellation();
+         }
+ 
++        // The session does not show the game any more (it ended, or the runtime paused it): everything that belongs to
++        // the headset is undone, so the monitor shows the whole picture and its mouse and frame rate work again.
++        void leaveHeadset(const char *why, bool ended)
++        {
++            if (ended && !g_xr.ended)
++            {
++                g_xr.ended = true;
++                std::fprintf(stderr, "[vr] session ended (%s); continuing on the monitor\n", why);
++            }
++            clearXrInput();
++            if (!std::exchange(g_xr.running, false))
++                return;
++            if (!ended)
++                std::fprintf(stderr, "[vr] session paused (%s): the game goes on on the monitor\n", why);
++            ga2_stereo::clear();
++            ga2_pgs::setTableSplit(false);
++            ga2_native3d::setTableReady(false);
++            g_tableView.active = false;
++            g_battleView = g_battleHolo = false;
++            // The frame rate follows the setting again instead of the headset.
++            g_xr.capHz = 0;
++            g_xr.periodCount = 0;
++            if (ga2_framepace::fps() > 0)
++                ga2_framepace::setUserCap(ga2_settings::fpsCap());
++            SetTargetFPS(ga2_framepace::enabled() ? 0 : 60);
++        }
++
+         XrPath controllerSubaction()
+         {
+             if (g_handOnly[0] == g_handOnly[1]) return XR_NULL_PATH;
+@@ -4166,7 +4238,8 @@ void main()
+             g_tableRecentred = true;
+             XrSpaceLocation head{XR_TYPE_SPACE_LOCATION};
+             if (!XR_SUCCEEDED(xr.xrLocateSpace(g_xr.view, g_xr.local, time, &head)) ||
+-                !(head.locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT))
++                !(head.locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT) ||
++                !(head.locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT))
+                 return;
+             const XrQuaternionf &o = head.pose.orientation;
+             const V3 forward = rotate(Q{o.x, o.y, o.z, o.w}, V3{0, 0, -1});
+@@ -4365,7 +4438,8 @@ void main()
+         return true;
+     }
+ 
+-    bool headsetRunning() { return mode() == Mode::Headset && g_xr.session != XR_NULL_HANDLE; }
++    bool headsetSession() { return mode() == Mode::Headset && g_xr.session != XR_NULL_HANDLE && !g_xr.ended; }
++    bool headsetRunning() { return headsetSession() && g_xr.running; }
+ 
+     // A session that is not running presses nothing.
+     PadState padState() { return g_xr.running ? g_xr.pad : PadState{}; }
+@@ -4387,7 +4461,7 @@ void main()
+ 
+     void renderHeadset(uint32_t texture, int texWidth, int texHeight, float srcWidth, float srcHeight, bool wide)
+     {
+-        if (!headsetRunning())
++        if (!headsetSession())
+             return;
+         pollEvents();
+         if (!g_xr.running)
+@@ -4399,10 +4473,18 @@ void main()
+ 
+         XrFrameWaitInfo waitInfo{XR_TYPE_FRAME_WAIT_INFO};
+         XrFrameState frameState{XR_TYPE_FRAME_STATE};
+-        if (!check(xr.xrWaitFrame(g_xr.session, &waitInfo, &frameState), "xrWaitFrame"))
+         {
+-            clearXrInput();
+-            return;
++            static int failures = 0;
++            const XrResult waited = xr.xrWaitFrame(g_xr.session, &waitInfo, &frameState);
++            if (!check(waited, "xrWaitFrame"))
++            {
++                clearXrInput();
++                // Nothing paces the loop then: a session that keeps failing is over as well.
++                if (sessionLost(waited) || ++failures >= 100)
++                    leaveHeadset("the VR runtime does not answer", true);
++                return;
++            }
++            failures = 0;
+         }
+         // The game's frame rate cap follows the headset's refresh rate (the governor still lowers the rate when
+         // the PC cannot keep up; the settings menu can lower the cap until the headset's rate changes). The rate is
+@@ -4449,6 +4531,11 @@ void main()
+         std::chrono::steady_clock::time_point eyesStart = afterWait, eyesEnd = afterWait;
+         XrFrameBeginInfo beginInfo{XR_TYPE_FRAME_BEGIN_INFO};
+         xr.xrBeginFrame(g_xr.session, &beginInfo);
++        if (g_xr.spaceChangeAt && frameState.predictedDisplayTime >= g_xr.spaceChangeAt)
++        {
++            g_xr.spaceChangeAt = 0;
++            g_xr.recentered = false; // until the head's place is known
++        }
+         if (!g_xr.recentered)
+             recenter(frameState.predictedDisplayTime);
+ 
+@@ -4732,7 +4819,32 @@ void main()
+             locate.space = g_xr.local;
+             XrViewState viewState{XR_TYPE_VIEW_STATE};
+             uint32_t viewCount = 0;
+-            if (XR_SUCCEEDED(xr.xrLocateViews(g_xr.session, &locate, &viewState, uint32_t(views.size()), &viewCount, views.data())))
++            bool located = XR_SUCCEEDED(xr.xrLocateViews(g_xr.session, &locate, &viewState, uint32_t(views.size()), &viewCount, views.data()));
++            if (located)
++            {
++                // While tracking is lost the poses mean nothing: the last known ones stay (nothing is drawn before
++                // there were any).
++                static std::vector<XrPosef> lastPoses;
++                const bool turned = viewState.viewStateFlags & XR_VIEW_STATE_ORIENTATION_VALID_BIT;
++                const bool placed = viewState.viewStateFlags & XR_VIEW_STATE_POSITION_VALID_BIT;
++                if (lastPoses.size() == views.size())
++                    for (size_t v = 0; v < views.size(); ++v)
++                    {
++                        if (!turned)
++                            views[v].pose.orientation = lastPoses[v].orientation;
++                        if (!placed || !turned)
++                            views[v].pose.position = lastPoses[v].position;
++                    }
++                else if (!turned || !placed)
++                    located = false;
++                if (located)
++                {
++                    lastPoses.clear();
++                    for (const XrView &v : views)
++                        lastPoses.push_back(v.pose);
++                }
++            }
++            if (located)
+             {
+                 // Stereo setup for the game's next frame: the head between the
+                 // eyes, a field of view covering both.
+diff --git a/ps2xRuntime/src/lib/ga2_vr.h b/ps2xRuntime/src/lib/ga2_vr.h
+index 3888ffb..0934abc 100644
+--- a/ps2xRuntime/src/lib/ga2_vr.h
++++ b/ps2xRuntime/src/lib/ga2_vr.h
+@@ -37,7 +37,11 @@ namespace ga2_vr
+     // game continues flat.
+     bool start();
+     // A headset session is running (render each frame with renderHeadset).
++    // The headset shows the game now. False on the monitor, also while a session is paused (the headset taken off) or
++    // after it ended.
+     bool headsetRunning();
++    // There is a session, running or not: renderHeadset() must be called every frame (it follows the session's state).
++    bool headsetSession();
+ 
+     // Outside BeginDrawing: renders and submits both eyes. texture is the
+     // game picture (GL id; the picture is srcWidth x srcHeight of it).
+diff --git a/ps2xRuntime/src/lib/ga2_vrguide.h b/ps2xRuntime/src/lib/ga2_vrguide.h
+index 40be2f3..9b5c6f6 100644
+--- a/ps2xRuntime/src/lib/ga2_vrguide.h
++++ b/ps2xRuntime/src/lib/ga2_vrguide.h
+@@ -106,7 +106,11 @@ namespace ga2_vrguide
+             }
+             // The game's own tutorial wins at the table: say how to do what it asks for.
+             if (in.table && (in.gates & GateAllActions) != GateAllActions && (in.gates & GateAllActions) != 0)
++            {
++                gameTutorial_ = true;
+                 return gameTutorial(in.gates, japanese);
++            }
++            gameTutorial_ = false;
+             Part want = Part::None;
+             if (in.theater && (state_ == Show || state_ == Basics))
+                 want = Part::Basics;
+@@ -198,13 +202,15 @@ namespace ga2_vrguide
+         // card must not also select or order at the table, a menu tap must not pause).
+         bool consumesA() const
+         {
+-            return (part_ == Part::Basics && (step_ == 2 || step_ >= 5)) || (part_ == Part::Battle && step_ >= 5);
++            return !gameTutorial_ && ((part_ == Part::Basics && (step_ == 2 || step_ >= 5)) || (part_ == Part::Battle && step_ >= 5));
+         }
+-        bool consumesMenu() const { return part_ == Part::Basics && step_ == 3; }
++        bool consumesMenu() const { return !gameTutorial_ && part_ == Part::Basics && step_ == 3; }
+ 
+         static constexpr double kSkipHold = 1.5;
+ 
+     private:
++        bool gameTutorial_ = false; // the card on show is about the game's own tutorial: no step waits for a button
++
+         int steps() const { return part_ == Part::Basics ? 6 : part_ == Part::Battle ? 7 : 0; }
+ 
+         void beginPart(Part p, double now)
+diff --git a/ps2xRuntime/src/lib/ps2_disc_mount.cpp b/ps2xRuntime/src/lib/ps2_disc_mount.cpp
+index b0381d3..42cd8a8 100644
+--- a/ps2xRuntime/src/lib/ps2_disc_mount.cpp
++++ b/ps2xRuntime/src/lib/ps2_disc_mount.cpp
+@@ -5,6 +5,7 @@
+ #include "runtime/ga2_fileread.h"
+ #include "ps2_runtime.h"
+ 
++#include <deque>
+ #include <nlohmann/json.hpp>
+ #include "runtime/sha256.h"
+ #include <algorithm>
+@@ -620,6 +621,51 @@ namespace ps2_disc
+         return false;
+     }
+ 
++    namespace
++    {
++        struct GameReads
++        {
++            std::mutex mutex;
++            std::deque<GameRead> reads;
++            uint64_t serial = 0u;
++        };
++        GameReads &gameReads()
++        {
++            static GameReads r;
++            return r;
++        }
++    }
++
++    void noteGameRead(uint64_t position, uint64_t size)
++    {
++        if (size == 0u)
++            return;
++        GameReads &r = gameReads();
++        std::lock_guard lock(r.mutex);
++        ++r.serial;
++        // Sequential reads (streams, large files in pieces) make one entry.
++        if (!r.reads.empty() && r.reads.back().position + r.reads.back().size == position && r.reads.back().size < (1u << 20))
++        {
++            // The serial moves on so a reader sees the new part too.
++            r.reads.back().size += size;
++            r.reads.back().serial = r.serial;
++            return;
++        }
++        r.reads.push_back({r.serial, position, size});
++        if (r.reads.size() > 8192u)
++            r.reads.pop_front();
++    }
++
++    std::vector<GameRead> gameReadsSince(uint64_t serial)
++    {
++        GameReads &r = gameReads();
++        std::lock_guard lock(r.mutex);
++        auto it = r.reads.end();
++        while (it != r.reads.begin() && std::prev(it)->serial > serial)
++            --it;
++        return {it, r.reads.end()};
++    }
++
+     bool readOverlay(const std::filesystem::path &image, uint64_t position, uint8_t *destination, size_t size)
+     {
+         std::lock_guard lock(mutex);
+diff --git a/ps2xRuntime/src/lib/ps2_disc_mount.h b/ps2xRuntime/src/lib/ps2_disc_mount.h
+index 81bfd07..ba56cfb 100644
+--- a/ps2xRuntime/src/lib/ps2_disc_mount.h
++++ b/ps2xRuntime/src/lib/ps2_disc_mount.h
+@@ -60,6 +60,16 @@ namespace ps2_disc
+     [[nodiscard]] bool readOverlay(const std::filesystem::path &image, uint64_t position,
+                                    uint8_t *destination, size_t size);
+ 
++    // What the game itself read from the current disc image (byte positions, mod sectors included), newest last: the
++    // VR and native battle maps learn from it which battle was loaded. The host's own reads are not noted.
++    struct GameRead
++    {
++        uint64_t serial = 0u, position = 0u, size = 0u;
++    };
++    void noteGameRead(uint64_t position, uint64_t size);
++    // The reads after `serial` still remembered (the last few thousand).
++    [[nodiscard]] std::vector<GameRead> gameReadsSince(uint64_t serial);
++
+     // A mod file NAME.ga2seg stands for the file NAME assembled from pieces:
+     // literal bytes stored in the .ga2seg file and byte ranges of the disc
+     // image (so a mod can rebuild a large archive while shipping only what
+diff --git a/ps2xRuntime/src/lib/ps2_pad.cpp b/ps2xRuntime/src/lib/ps2_pad.cpp
+index 86897dd..6f8d648 100644
+--- a/ps2xRuntime/src/lib/ps2_pad.cpp
++++ b/ps2xRuntime/src/lib/ps2_pad.cpp
+@@ -7,6 +7,7 @@
+ #include "ps2_mouse.h"
+ #include "ps2_mouse_menus.h"
+ #include "runtime/gs/gs_pgs.h"
++#include "runtime/ga2_gamepad.h"
+ #include "runtime/ga2_framepace.h"
+ #include <cctype>
+ #include <cmath>
+@@ -91,7 +92,7 @@ namespace
+         neutralPad(data);
+ 
+         uint16_t btns = 0xFFFFu;
+-        constexpr int kGamepad = 0;
++        const int kGamepad = ga2_gamepad::index();
+         const bool useGamepad = IsGamepadAvailable(kGamepad);
+         auto clearBit = [&btns](uint16_t mask)
+         { btns &= ~mask; };
+@@ -142,28 +143,27 @@ namespace
+             data[4] = stickByte(rx);
+             data[5] = stickByte(ry);
+         }
+-        else
+-        {
+-            // The keyboard map is ps2_pad_keys.h (the prompt icons and docs/PLAYING.md show it).
+-            static ps2_pad_keys::State keys;
+-            const uint16_t held = ps2_pad_keys::held(
+-                keys, [](int key) { return IsKeyDown(key); }, [](int key) { return IsKeyPressed(key); });
+-            btns &= static_cast<uint16_t>(~held);
+-        }
++        // The keyboard plays along with a gamepad (one may be plugged in and lie unused). Its map is ps2_pad_keys.h
++        // (the prompt icons and docs/PLAYING.md show it).
++        static ps2_pad_keys::State keys;
++        const uint16_t keysHeld = ps2_pad_keys::held(
++            keys, [](int key) { return IsKeyDown(key); }, [](int key) { return IsKeyPressed(key); });
++        btns &= static_cast<uint16_t>(~keysHeld);
+ 
+         // Mouse (ps2_mouse): clicks, wheel, known menus and the on-screen pad.
+-        btns &= static_cast<uint16_t>(~ps2_mouse::heldButtons());
++        const uint16_t mouseHeld = static_cast<uint16_t>(ps2_mouse::heldButtons());
++        btns &= static_cast<uint16_t>(~mouseHeld);
+         const ga2_vr::PadState vr = ga2_vr::padState();
+         btns &= static_cast<uint16_t>(~vr.buttons);
+ 
+-        // Without a gamepad the D-pad (keys or on-screen) also tilts the left
+-        // stick fully: some screens (the ship map) scroll only with the stick.
+-        if (!useGamepad)
++        // The D-pad of the keyboard or the on-screen pad also tilts the left stick fully: some screens (the ship
++        // map) scroll only with the stick. A gamepad has its own stick for that.
+         {
+-            if ((btns & PAD_LEFT) == 0u) data[6] = 0x00;
+-            if ((btns & PAD_RIGHT) == 0u) data[6] = 0xFF;
+-            if ((btns & PAD_UP) == 0u) data[7] = 0x00;
+-            if ((btns & PAD_DOWN) == 0u) data[7] = 0xFF;
++            const uint16_t tilt = static_cast<uint16_t>(keysHeld | mouseHeld | (useGamepad ? 0u : vr.buttons));
++            if (tilt & PAD_LEFT) data[6] = 0x00;
++            if (tilt & PAD_RIGHT) data[6] = 0xFF;
++            if (tilt & PAD_UP) data[7] = 0x00;
++            if (tilt & PAD_DOWN) data[7] = 0xFF;
+         }
+ 
+         // The VR controllers' sticks, proportional (over the D-pad's full tilt above).
+@@ -212,13 +212,13 @@ namespace
+                             KEY_LEFT_SHIFT, KEY_RIGHT_SHIFT})
+                 if (IsKeyPressed(key))
+                     style = "keyboard";
+-            if (IsGamepadAvailable(0))
++            if (const int slot = ga2_gamepad::index(); IsGamepadAvailable(slot))
+             {
+                 bool used = GetGamepadButtonPressed() != GAMEPAD_BUTTON_UNKNOWN;
+                 for (int axis = 0; axis < 4; ++axis)
+-                    used = used || std::fabs(GetGamepadAxisMovement(0, axis)) > 0.5f;
++                    used = used || std::fabs(GetGamepadAxisMovement(slot, axis)) > 0.5f;
+                 if (used || current.empty())
+-                    style = padStyle(GetGamepadName(0));
++                    style = padStyle(GetGamepadName(slot));
+             }
+             if (style.empty())
+                 style = "keyboard";
+diff --git a/ps2xTest/src/ps2_disc_mount_tests.cpp b/ps2xTest/src/ps2_disc_mount_tests.cpp
+index b2ead73..2795c77 100644
+--- a/ps2xTest/src/ps2_disc_mount_tests.cpp
++++ b/ps2xTest/src/ps2_disc_mount_tests.cpp
+@@ -166,6 +166,19 @@ void register_ps2_disc_mount_tests()
+         t.IsTrue(handle!=0u && env.host.readHostFile(handle,0u,data.data(),data.size(),read),"IOP guest file reads original extent");
+         t.Equals(read,data.size(),"exact logical file bytes"); t.Equals(data[0],uint8_t(0x31u),"guest file image payload"); env.host.closeHostFile(handle);
+     });
++    tc.Run("game reads are remembered in order and sequential ones join", [](TestCase &t)
++    {
++        const auto last = [] { const auto all = ps2_disc::gameReadsSince(0u); return all.empty() ? 0u : all.back().serial; };
++        const uint64_t before = last();
++        ps2_disc::noteGameRead(0x7000000u, 0x800u);
++        ps2_disc::noteGameRead(0x7000800u, 0x800u);
++        ps2_disc::noteGameRead(0x9000000u, 0x10u);
++        const auto reads = ps2_disc::gameReadsSince(before);
++        t.Equals(reads.size(), size_t(2), "two places were read");
++        t.IsTrue(reads.size() == 2u && reads[0].position == 0x7000000u && reads[0].size == 0x1000u &&
++                 reads[1].position == 0x9000000u, "positions and sizes, oldest first");
++        t.IsTrue(ps2_disc::gameReadsSince(last()).empty(), "nothing new");
++    });
+     tc.Run("A to B to A and same-path replacement revoke lookup and file handles", [](TestCase &t)
+     {
+         Env env; const auto a=env.root/"a.iso", b=env.root/"b.iso";
+-- 
+2.56.0
+

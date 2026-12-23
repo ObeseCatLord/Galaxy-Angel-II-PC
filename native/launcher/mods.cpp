@@ -116,9 +116,10 @@ namespace ga2
 
     void Mods::save() const
     {
-        std::ofstream out(configFile(m_dataDir), std::ios::trunc);
+        std::string text;
         for (const std::string &id : m_enabled)
-            out << "enabled=" << id << '\n';
+            text += "enabled=" + id + "\n";
+        writeTextFile(configFile(m_dataDir), text);
     }
 
     std::vector<const ModInfo *> Mods::active(const std::string &language) const

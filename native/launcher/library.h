@@ -71,6 +71,8 @@ namespace ga2
         // Identifies the image, hashes it once, writes its manifest and
         // program into the data directory and records it. Returns the disc id.
         std::string import(const std::filesystem::path &image, ImportProgress *progress = nullptr);
+        // Which disc an image is by its program's name, without hashing it; empty when it is none of them.
+        static std::string identify(const std::filesystem::path &image);
 
         // Command line for the engine binary that plays `entry`.
         std::vector<std::string> engineCommand(const StartEntry &entry, const std::filesystem::path &engineDir) const;

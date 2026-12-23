@@ -802,8 +802,10 @@ namespace inst::platform
 #endif
     }
 
-    fs::path selfPath()
+    namespace
     {
+        fs::path readSelfPath()
+        {
 #ifdef _WIN32
         std::wstring buffer(MAX_PATH, L'\0');
         for (;;)
@@ -821,6 +823,15 @@ namespace inst::platform
         std::error_code error;
         return fs::read_symlink("/proc/self/exe", error);
 #endif
+        }
+    }
+
+    // The path this program was started from, read once (main asks for it first): after an update moved the running
+    // copy away, the system reports where that copy went, not where the installer is.
+    fs::path selfPath()
+    {
+        static const fs::path path = readSelfPath();
+        return path;
     }
 
     // --- dialogs and the desktop ----------------------------------------------------------------------------
@@ -946,7 +957,8 @@ namespace inst::platform
             if (DeleteFileW(file.c_str()) || GetLastError() == ERROR_FILE_NOT_FOUND) break;
             Sleep(250);
         }
-        RemoveDirectoryW((dir / ".ga2-installer").c_str());
+        std::error_code ignored;
+        std::filesystem::remove_all(dir / ".ga2-installer", ignored); // a replaced copy of the installer may be in it
         RemoveDirectoryW(dir.c_str()); // only when empty
         // This copy in %TEMP% goes with the next temp clean-up.
 #else

@@ -23,7 +23,9 @@ namespace ga2_hud
     // A 2D layer item (by its pointer) that always squeezes about the screen
     // centre, wherever it is put (the tactical map's cursor ring, which follows
     // the mouse; the edge rules would move it away from the pointer).
-    void keepCentred(uint32_t item);
+    // (`slot`: the guest address of the pointer to it in its owner's list; once that holds something else, the item is
+    // gone and its memory may belong to another one.)
+    void keepCentred(uint32_t item, uint32_t slot);
 
     // The HUD as separate pieces (for the VR battle table, which shows the map itself and the HUD around it): while
     // capturing, every 2D layer item drawn with a rectangle (not the unit icons, the cursor ring, markers or

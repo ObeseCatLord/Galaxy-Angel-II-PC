@@ -499,6 +499,8 @@ namespace
         // A press the game is asked for: until its frames are over, the pick stays on its target.
         uint64_t holdUntilSerial = 0;
         uint32_t holdUnit = 0;
+        uint32_t holdMgr = 0;     // the battle it belongs to
+        int64_t holdAt = 0;
         bool holdGround = false;
         float holdX = 0, holdZ = 0;
         uint32_t lastHover[2] = {0, 0};
@@ -887,6 +889,8 @@ namespace
         auto hold = [&](uint32_t unit, bool onGround, float x, float z, int presses) {
             g_table.holdUntilSerial = st.serial + uint64_t(presses) * 4u + 4u;
             g_table.holdUnit = unit;
+            g_table.holdMgr = mgr;
+            g_table.holdAt = now;
             g_table.holdGround = onGround;
             g_table.holdX = x;
             g_table.holdZ = z;
@@ -1028,6 +1032,11 @@ namespace
             else if (up)
                 g_table.pressed = false;
         }
+        // (The hold ends with its battle, with its unit, and after half a second: the serial stands still while another
+        // view is shown.)
+        if (g_table.holdMgr != mgr || now - g_table.holdAt > 500'000'000 ||
+            (g_table.holdUnit && !usable<I>(ram, g_table.holdUnit)))
+            g_table.holdUntilSerial = 0;
         if (st.serial < g_table.holdUntilSerial)
         {
             best = g_table.holdUnit;
@@ -1302,7 +1311,7 @@ namespace
         const uint32_t first = word(ram, ring + 0x64u), last = word(ram, ring + 0x68u);
         if (first >= 0x100000u && last <= 0x2000000u && last > first && last - first <= 64u * 4u)
             for (uint32_t at = first; at < last; at += 4u)
-                ga2_hud::keepCentred(word(ram, at));
+                ga2_hud::keepCentred(word(ram, at), at);
         // A call of the game's function from inside the hook: its own register
         // state (saved and restored), the stack below the hooked call's.
         const R5900Context saved = *ctx;

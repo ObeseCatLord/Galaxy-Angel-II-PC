@@ -28,4 +28,6 @@ namespace ga2
     // ANSI code page). getEnvironment returns "" when the variable is unset.
     std::string getEnvironment(const char *name);
     void setEnvironment(const char *name, const std::string &value);
+    // Writes a small file whole or not at all (a temporary file renamed over the old one).
+    bool writeTextFile(const std::filesystem::path &path, const std::string &text);
 }

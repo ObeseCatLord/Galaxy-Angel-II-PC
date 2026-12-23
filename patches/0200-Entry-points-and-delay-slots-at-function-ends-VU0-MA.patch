@@ -1,0 +1,449 @@
+From c11fbd751acf277e8254d2d35ef577fc1b17f156 Mon Sep 17 00:00:00 2001
+From: ObeseCatLord <6099645+ObeseCatLord@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 02:53:42 -0600
+Subject: [PATCH 200/204] Entry points and delay slots at function ends, VU0
+ MAX/MINI on raw bits
+
+A branch that ends a function now runs its delay slot, code blocks only reached through pointers branch into each other through registered entry points, branches that leave every function are reported, and VU0 MAX/MINI compare the raw bits as the hardware does.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ ps2xRecomp/include/ps2recomp/ps2_recompiler.h |   3 +
+ ps2xRecomp/src/lib/control_flow_analyzer.cpp  |  19 +-
+ ps2xRecomp/src/lib/ps2_recompiler.cpp         | 171 ++++++++++++------
+ ps2xRecomp/src/lib/vu_translation_helpers.cpp |  12 +-
+ ps2xRuntime/include/ps2_runtime_macros.h      |  13 ++
+ ps2xTest/src/ps2_recompiler_tests.cpp         |   9 +-
+ 6 files changed, 154 insertions(+), 73 deletions(-)
+
+diff --git a/ps2xRecomp/include/ps2recomp/ps2_recompiler.h b/ps2xRecomp/include/ps2recomp/ps2_recompiler.h
+index dd62275..2850cdc 100644
+--- a/ps2xRecomp/include/ps2recomp/ps2_recompiler.h
++++ b/ps2xRecomp/include/ps2recomp/ps2_recompiler.h
+@@ -10,6 +10,7 @@
+ #include <unordered_set>
+ #include <filesystem>
+ #include <memory>
++#include <optional>
+ #include <map>
+ 
+ namespace ps2recomp
+@@ -77,7 +78,9 @@ namespace ps2recomp
+         std::unordered_map<uint32_t, std::vector<uint32_t>> m_resumeEntryTargetsByOwner;
+         CodeGenerator::BootstrapInfo m_bootstrapInfo;
+ 
++        std::optional<Instruction> decodeInstructionAt(uint32_t address, const std::string &functionName);
+         bool decodeFunction(Function &function);
++        void completeTrailingDelaySlots();
+         void discoverAdditionalEntryPoints();
+         bool shouldSkipFunction(const Function &function) const;
+         bool isStubFunction(const Function &function) const;
+diff --git a/ps2xRecomp/src/lib/control_flow_analyzer.cpp b/ps2xRecomp/src/lib/control_flow_analyzer.cpp
+index ed7578d..a820f46 100644
+--- a/ps2xRecomp/src/lib/control_flow_analyzer.cpp
++++ b/ps2xRecomp/src/lib/control_flow_analyzer.cpp
+@@ -53,7 +53,9 @@ namespace ps2recomp
+                 return nullptr;
+             }
+ 
++            // A real function first, else the standalone entry_* block there.
+             const Function *best = nullptr;
++            const Function *bestBlock = nullptr;
+             for (const auto &candidateFn : *allFunctions)
+             {
+                 if (!candidateFn.isRecompiled || candidateFn.isStub || candidateFn.isSkipped)
+@@ -61,23 +63,19 @@ namespace ps2recomp
+                     continue;
+                 }
+ 
+-                if (candidateFn.name.rfind("entry_", 0) == 0)
+-                {
+-                    continue;
+-                }
+-
+                 if (address < candidateFn.start || address >= candidateFn.end)
+                 {
+                     continue;
+                 }
+ 
+-                if (!best || candidateFn.start > best->start)
++                const Function *&slot = candidateFn.name.rfind("entry_", 0) == 0 ? bestBlock : best;
++                if (!slot || candidateFn.start > slot->start)
+                 {
+-                    best = &candidateFn;
++                    slot = &candidateFn;
+                 }
+             }
+ 
+-            return best;
++            return best ? best : bestBlock;
+         };
+ 
+         auto queueExternalEntryTarget = [&](uint32_t target)
+@@ -85,6 +83,11 @@ namespace ps2recomp
+             const Function *containingFn = findContainingExternalFunction(target);
+             if (!containingFn)
+             {
++                // Nothing covers it: reported by the caller.
++                if (allFunctions && isExecutableAddress(target))
++                {
++                    result.externalEntryPoints.insert(target);
++                }
+                 return;
+             }
+ 
+diff --git a/ps2xRecomp/src/lib/ps2_recompiler.cpp b/ps2xRecomp/src/lib/ps2_recompiler.cpp
+index 8c1c7c5..f6c0d60 100644
+--- a/ps2xRecomp/src/lib/ps2_recompiler.cpp
++++ b/ps2xRecomp/src/lib/ps2_recompiler.cpp
+@@ -1959,7 +1959,12 @@ namespace ps2recomp
+             }
+         }
+ 
+-        auto findContainingFunction = [&](uint32_t address) -> const Function *
++        completeTrailingDelaySlots();
++
++        // The function that owns an address: a real one, else the standalone
++        // entry_* block around it (code only reached through pointers is cut
++        // into several of those, and they branch into each other).
++        auto findContainingFunctionOfKind = [&](uint32_t address, bool entryBlocks) -> const Function *
+         {
+             const Function *best = nullptr;
+             for (const auto &function : m_functions)
+@@ -1969,7 +1974,7 @@ namespace ps2recomp
+                     continue;
+                 }
+ 
+-                if (isEntryFunctionName(function.name))
++                if (isEntryFunctionName(function.name) != entryBlocks)
+                 {
+                     continue;
+                 }
+@@ -2001,6 +2006,11 @@ namespace ps2recomp
+             }
+             return best;
+         };
++        auto findContainingFunction = [&](uint32_t address) -> const Function *
++        {
++            const Function *owner = findContainingFunctionOfKind(address, false);
++            return owner ? owner : findContainingFunctionOfKind(address, true);
++        };
+ 
+         // Ghidra exports standalone code blocks (static initializers, thunks, ...) as entry_* labels. Only entry_*
+         // blocks nested inside a real function are synthetic wrappers; standalone ones need their own resume
+@@ -2069,6 +2079,10 @@ namespace ps2recomp
+                 const Function *owner = findContainingFunction(target);
+                 if (!owner)
+                 {
++                    // Calls to functions bound to native code are fine.
++                    if (std::none_of(m_functions.begin(), m_functions.end(),
++                                     [&](const Function &f) { return f.start == target; }))
++                        m_reporter.warningAt("entry-points", function.name, target, "branch to code outside every function");
+                     continue;
+                 }
+ 
+@@ -2112,81 +2126,122 @@ namespace ps2recomp
+         }
+     }
+ 
+-    bool PS2Recompiler::decodeFunction(Function &function)
++    std::optional<Instruction> PS2Recompiler::decodeInstructionAt(uint32_t address, const std::string &functionName)
+     {
+-        std::vector<Instruction> instructions;
+-        bool truncated = false;
++        try
++        {
++            if (!m_elfParser->isValidAddress(address))
++            {
++                std::ostringstream msg;
++                msg << "Invalid address 0x" << std::hex << address << " (truncating decode)";
++                m_reporter.warningAt("decode", functionName, address, msg.str());
++                return std::nullopt;
++            }
+ 
+-        uint32_t start = function.start;
+-        uint32_t end = function.end;
++            uint32_t rawInstruction = m_elfParser->readWord(address);
++            const uint32_t originalInstruction = rawInstruction;
+ 
+-        for (uint32_t address = start; address < end; address += 4)
+-        {
+-            try
++            auto patchIt = m_config.patches.find(address);
++            if (patchIt != m_config.patches.end())
+             {
+-                if (!m_elfParser->isValidAddress(address))
++                const PatchClass patchClass = classifyPatchedInstruction(originalInstruction);
++                if (shouldApplyConfiguredPatch(patchClass, m_config))
+                 {
++                    try
+                     {
++                        rawInstruction = std::stoul(patchIt->second, nullptr, 0);
+                         std::ostringstream msg;
+-                        msg << "Invalid address 0x" << std::hex << address << " (truncating decode)";
+-                        m_reporter.warningAt("decode", function.name, address, msg.str());
++                        msg << "Applied patch at 0x" << std::hex << address;
++                        m_reporter.info("patch", msg.str());
+                     }
+-                    truncated = true;
+-                    break;
+-                }
+-
+-                uint32_t rawInstruction = m_elfParser->readWord(address);
+-                const uint32_t originalInstruction = rawInstruction;
+-
+-                auto patchIt = m_config.patches.find(address);
+-                if (patchIt != m_config.patches.end())
+-                {
+-                    const PatchClass patchClass = classifyPatchedInstruction(originalInstruction);
+-                    if (shouldApplyConfiguredPatch(patchClass, m_config))
++                    catch (const std::exception &e)
+                     {
+-                        try
+-                        {
+-                            rawInstruction = std::stoul(patchIt->second, nullptr, 0);
+-                            {
+-                                std::ostringstream msg;
+-                                msg << "Applied patch at 0x" << std::hex << address;
+-                                m_reporter.info("patch", msg.str());
+-                            }
+-                        }
+-                        catch (const std::exception &e)
+-                        {
+-                            {
+-                                std::ostringstream msg;
+-                                msg << "Invalid patch value at 0x" << std::hex << address
+-                                    << " (" << patchIt->second << "): " << e.what()
+-                                    << ". Using original instruction.";
+-                                m_reporter.warningAt("patch", function.name, address, msg.str());
+-                            }
+-                        }
++                        std::ostringstream msg;
++                        msg << "Invalid patch value at 0x" << std::hex << address
++                            << " (" << patchIt->second << "): " << e.what()
++                            << ". Using original instruction.";
++                        m_reporter.warningAt("patch", functionName, address, msg.str());
+                     }
+                 }
++            }
+ 
+-                Instruction inst = m_decoder->decodeInstruction(address, rawInstruction, !m_config.lowMemoryMode);
++            Instruction inst = m_decoder->decodeInstruction(address, rawInstruction, !m_config.lowMemoryMode);
+ 
+-                auto mmioIt = m_config.mmioByInstructionAddress.find(address);
+-                if (mmioIt != m_config.mmioByInstructionAddress.end())
+-                {
+-                    inst.isMmio = true;
+-                    inst.mmioAddress = mmioIt->second;
+-                }
++            auto mmioIt = m_config.mmioByInstructionAddress.find(address);
++            if (mmioIt != m_config.mmioByInstructionAddress.end())
++            {
++                inst.isMmio = true;
++                inst.mmioAddress = mmioIt->second;
++            }
++            return inst;
++        }
++        catch (const std::exception &e)
++        {
++            std::ostringstream msg;
++            msg << "Error decoding instruction: " << e.what() << " (truncating decode)";
++            m_reporter.warningAt("decode", functionName, address, msg.str());
++            return std::nullopt;
++        }
++    }
+ 
+-                instructions.push_back(inst);
++    // A function (or a slice of one) can end on a branch whose delay slot is
++    // another function's first instruction. The slot still executes with the
++    // branch, so decode it past the end; without it the branch would run with
++    // a NOP in its place.
++    void PS2Recompiler::completeTrailingDelaySlots()
++    {
++        size_t completed = 0u;
++        for (const auto &function : m_functions)
++        {
++            if (!function.isRecompiled || function.isStub || function.isSkipped)
++            {
++                continue;
+             }
+-            catch (const std::exception &e)
++            auto decodedIt = m_decodedFunctions.find(function.start);
++            if (decodedIt == m_decodedFunctions.end() || decodedIt->second.empty() ||
++                !decodedIt->second.back().hasDelaySlot)
++            {
++                continue;
++            }
++            // A branch that is itself the last delay slot has no slot of its own.
++            auto &instructions = decodedIt->second;
++            if (instructions.size() > 1u && instructions[instructions.size() - 2u].hasDelaySlot)
++            {
++                continue;
++            }
++            const uint32_t slotAddress = instructions.back().address + 4u;
++            if (std::optional<Instruction> slot = decodeInstructionAt(slotAddress, function.name))
++            {
++                instructions.push_back(std::move(*slot));
++                ++completed;
++            }
++            else
++            {
++                m_reporter.errorAt("decode", function.name, slotAddress, "no delay slot for the function's last branch");
++            }
++        }
++        if (completed > 0u)
++        {
++            std::ostringstream msg;
++            msg << "decoded " << completed << " delay slot(s) past the end of their function";
++            m_reporter.progress(msg.str());
++        }
++    }
++
++    bool PS2Recompiler::decodeFunction(Function &function)
++    {
++        std::vector<Instruction> instructions;
++        bool truncated = false;
++
++        for (uint32_t address = function.start; address < function.end; address += 4)
++        {
++            std::optional<Instruction> inst = decodeInstructionAt(address, function.name);
++            if (!inst)
+             {
+-                {
+-                    std::ostringstream msg;
+-                    msg << "Error decoding instruction: " << e.what() << " (truncating decode)";
+-                    m_reporter.warningAt("decode", function.name, address, msg.str());
+-                }
+                 truncated = true;
+                 break;
+             }
++            instructions.push_back(std::move(*inst));
+         }
+ 
+         if (instructions.empty())
+diff --git a/ps2xRecomp/src/lib/vu_translation_helpers.cpp b/ps2xRecomp/src/lib/vu_translation_helpers.cpp
+index 611b5f0..4c21e0f 100644
+--- a/ps2xRecomp/src/lib/vu_translation_helpers.cpp
++++ b/ps2xRecomp/src/lib/vu_translation_helpers.cpp
+@@ -250,7 +250,7 @@ namespace ps2recomp
+ 
+         std::string shuffle_pattern = fmt::format("_MM_SHUFFLE({},{},{},{})", field, field, field, field);
+ 
+-        return fmt::format("{{ __m128 res = _mm_min_ps(ctx->vu0_vf[{}], _mm_shuffle_ps(ctx->vu0_vf[{}], ctx->vu0_vf[{}], {})); "
++        return fmt::format("{{ __m128 res = PS2_VMINI(ctx->vu0_vf[{}], _mm_shuffle_ps(ctx->vu0_vf[{}], ctx->vu0_vf[{}], {})); "
+                            "__m128i mask = _mm_set_epi32({}, {}, {}, {}); "
+                            "ctx->vu0_vf[{}] = _mm_blendv_ps(ctx->vu0_vf[{}], res, _mm_castsi128_ps(mask)); }}",
+                            vfs, vft, vft, shuffle_pattern,
+@@ -269,7 +269,7 @@ namespace ps2recomp
+ 
+         std::string shuffle_pattern = fmt::format("_MM_SHUFFLE({},{},{},{})", field, field, field, field);
+ 
+-        return fmt::format("{{ __m128 res = _mm_max_ps(ctx->vu0_vf[{}], _mm_shuffle_ps(ctx->vu0_vf[{}], ctx->vu0_vf[{}], {})); "
++        return fmt::format("{{ __m128 res = PS2_VMAX(ctx->vu0_vf[{}], _mm_shuffle_ps(ctx->vu0_vf[{}], ctx->vu0_vf[{}], {})); "
+                            "__m128i mask = _mm_set_epi32({}, {}, {}, {}); "
+                            "ctx->vu0_vf[{}] = _mm_blendv_ps(ctx->vu0_vf[{}], res, _mm_castsi128_ps(mask)); }}",
+                            vfs, vft, vft, shuffle_pattern,
+@@ -330,7 +330,7 @@ namespace ps2recomp
+         uint8_t vfs = inst.rd;
+         uint8_t vft = inst.rt;
+         uint8_t dest_mask = inst.vectorInfo.vectorField;
+-        return fmt::format("{{ __m128 res = _mm_max_ps(ctx->vu0_vf[{}], ctx->vu0_vf[{}]); "
++        return fmt::format("{{ __m128 res = PS2_VMAX(ctx->vu0_vf[{}], ctx->vu0_vf[{}]); "
+                            "__m128i mask = _mm_set_epi32({}, {}, {}, {}); "
+                            "ctx->vu0_vf[{}] = _mm_blendv_ps(ctx->vu0_vf[{}], res, _mm_castsi128_ps(mask)); }}",
+                            vfs, vft,
+@@ -344,7 +344,7 @@ namespace ps2recomp
+         uint8_t vfd = inst.sa;
+         uint8_t vfs = inst.rd;
+         uint8_t dest_mask = inst.vectorInfo.vectorField;
+-        return fmt::format("{{ __m128 res = _mm_max_ps(ctx->vu0_vf[{}], _mm_set1_ps(ctx->vu0_i)); "
++        return fmt::format("{{ __m128 res = PS2_VMAX(ctx->vu0_vf[{}], _mm_set1_ps(ctx->vu0_i)); "
+                            "__m128i mask = _mm_set_epi32({}, {}, {}, {}); "
+                            "ctx->vu0_vf[{}] = _mm_blendv_ps(ctx->vu0_vf[{}], res, _mm_castsi128_ps(mask)); }}",
+                            vfs,
+@@ -358,7 +358,7 @@ namespace ps2recomp
+         uint8_t vfd = inst.sa;
+         uint8_t vfs = inst.rd;
+         uint8_t dest_mask = inst.vectorInfo.vectorField;
+-        return fmt::format("{{ __m128 res = _mm_min_ps(ctx->vu0_vf[{}], _mm_set1_ps(ctx->vu0_i)); "
++        return fmt::format("{{ __m128 res = PS2_VMINI(ctx->vu0_vf[{}], _mm_set1_ps(ctx->vu0_i)); "
+                            "__m128i mask = _mm_set_epi32({}, {}, {}, {}); "
+                            "ctx->vu0_vf[{}] = _mm_blendv_ps(ctx->vu0_vf[{}], res, _mm_castsi128_ps(mask)); }}",
+                            vfs,
+@@ -463,7 +463,7 @@ namespace ps2recomp
+         uint8_t vfs = inst.rd;
+         uint8_t vft = inst.rt;
+         uint8_t dest_mask = inst.vectorInfo.vectorField;
+-        return fmt::format("{{ __m128 res = _mm_min_ps(ctx->vu0_vf[{}], ctx->vu0_vf[{}]); "
++        return fmt::format("{{ __m128 res = PS2_VMINI(ctx->vu0_vf[{}], ctx->vu0_vf[{}]); "
+                            "__m128i mask = _mm_set_epi32({}, {}, {}, {}); "
+                            "ctx->vu0_vf[{}] = _mm_blendv_ps(ctx->vu0_vf[{}], res, _mm_castsi128_ps(mask)); }}",
+                            vfs, vft,
+diff --git a/ps2xRuntime/include/ps2_runtime_macros.h b/ps2xRuntime/include/ps2_runtime_macros.h
+index fdcd355..904aa88 100644
+--- a/ps2xRuntime/include/ps2_runtime_macros.h
++++ b/ps2xRuntime/include/ps2_runtime_macros.h
+@@ -146,6 +146,19 @@ static inline uint32_t ps2_plzcw32(uint32_t x)
+ #define PS2_VMUL(a, b) _mm_mul_ps((__m128)(a), (__m128)(b))
+ #define PS2_VDIV(a, b) _mm_div_ps((__m128)(a), (__m128)(b))
+ #define PS2_VMULQ(a, q) _mm_mul_ps((__m128)(a), _mm_set1_ps(q))
++// VMAX/VMINI compare the raw bits as sign-magnitude integers and copy one
++// operand unchanged (integers and denormals included).
++static inline __m128i ps2_vmagnitude_order(__m128i v)
++{
++    return _mm_xor_si128(v, _mm_srli_epi32(_mm_srai_epi32(v, 31), 1));
++}
++static inline __m128 ps2_vselect_greater(__m128 a, __m128 b, __m128 greater, __m128 other)
++{
++    const __m128i m = _mm_cmpgt_epi32(ps2_vmagnitude_order(_mm_castps_si128(a)), ps2_vmagnitude_order(_mm_castps_si128(b)));
++    return _mm_castsi128_ps(_mm_or_si128(_mm_and_si128(m, _mm_castps_si128(greater)), _mm_andnot_si128(m, _mm_castps_si128(other))));
++}
++static inline __m128 PS2_VMAX(__m128 a, __m128 b) { return ps2_vselect_greater(a, b, a, b); }
++static inline __m128 PS2_VMINI(__m128 a, __m128 b) { return ps2_vselect_greater(a, b, b, a); }
+ #define PS2_VBLEND(a, b, mask) PS2_BLENDV_PS((__m128)(a), (__m128)(b), (__m128)(mask))
+ 
+ // Memory access helpers - Hybrid Fast/Slow Path
+diff --git a/ps2xTest/src/ps2_recompiler_tests.cpp b/ps2xTest/src/ps2_recompiler_tests.cpp
+index 201b71e..5135c5f 100644
+--- a/ps2xTest/src/ps2_recompiler_tests.cpp
++++ b/ps2xTest/src/ps2_recompiler_tests.cpp
+@@ -285,7 +285,7 @@ static bool writeMinimalMipsElfWithStandaloneEntryBlock(const std::filesystem::p
+     text->set_addr_align(4);
+     text->set_address(0x00100000u);
+ 
+-    const std::array<uint32_t, 8> textWords = {
++    const std::array<uint32_t, 10> textWords = {
+         0x0C040004u, // entry_00100000: jal 0x00100010
+         0x00000000u, // nop
+         0x03E00008u, // jr $ra (the JAL return address, 0x00100008, is a resume point)
+@@ -293,6 +293,8 @@ static bool writeMinimalMipsElfWithStandaloneEntryBlock(const std::filesystem::p
+         0x03E00008u, // callee at 0x00100010: jr $ra
+         0x00000000u, // nop
+         0x03E00008u, // other at 0x00100018: jr $ra
++        0x00000000u, // nop
++        0x08040003u, // entry_00100020: j 0x0010000C (inside entry_00100000)
+         0x00000000u  // nop
+     };
+     text->set_data(reinterpret_cast<const char *>(textWords.data()),
+@@ -319,6 +321,8 @@ static bool writeMinimalMipsElfWithStandaloneEntryBlock(const std::filesystem::p
+                        ELFIO::STB_GLOBAL, ELFIO::STT_FUNC, 0, text->get_index());
+     symbols.add_symbol(strings, "other", 0x00100018u, 8u,
+                        ELFIO::STB_GLOBAL, ELFIO::STT_FUNC, 0, text->get_index());
++    symbols.add_symbol(strings, "entry_00100020", 0x00100020u, 8u,
++                       ELFIO::STB_GLOBAL, ELFIO::STT_FUNC, 0, text->get_index());
+ 
+     ELFIO::segment *textSegment = writer.segments.add();
+     textSegment->set_type(ELFIO::PT_LOAD);
+@@ -1504,6 +1508,9 @@ void register_ps2_recompiler_tests()
+                     std::istreambuf_iterator<char>()};
+                 t.IsTrue(registration.find("// 0x100008") != std::string::npos,
+                          "JAL return address inside a standalone entry_ block should be registered as a resume point");
++                // Standalone blocks also branch into each other (code only reached through pointers).
++                t.IsTrue(registration.find("// 0x10000c") != std::string::npos,
++                         "a branch from one standalone entry_ block into another should register its target");
+             }
+ 
+             std::error_code removeError;
+-- 
+2.56.0
+

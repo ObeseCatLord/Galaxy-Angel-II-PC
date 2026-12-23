@@ -197,6 +197,12 @@ def generate(private, disc, build=BUILD, generated_root=None):
         old = json.loads((final / "identity.json").read_text())
         if old["elf_sha256"] != data["boot"]["sha256"]:
             raise ValueError(f"{disc}: different build in output directory; use a new private root")
+    functions_csv = analysis / "functions.csv"
+    mapped = functions_csv.read_text()
+    repaired, dropped = merge_delay_slot_starts(boot, mapped)
+    if dropped:
+        print(f"{disc}: merged {len(dropped)} block(s) that started on a delay slot: {', '.join(dropped)}")
+        functions_csv.write_text(repaired)
     # Generate into a fresh directory and swap it in, so files from an older
     # function map can never linger and be globbed into the build.
     output = generated_root / f".{disc}.new"
@@ -245,6 +251,10 @@ def generate(private, disc, build=BUILD, generated_root=None):
     run([toolchain_binary(build, "ps2xRecomp/ps2_recomp"), config], analysis / "recomp.log")
     if not (output / "register_functions.cpp").exists():
         raise ValueError(f"{disc}: no generated function table")
+    problems = check_generated(output, boot)
+    if problems:
+        shown = "\n  ".join(problems[:20])
+        raise ValueError(f"{disc}: {len(problems)} problem(s) in the generated code:\n  {shown}")
     generator = subprocess.run(["git", "-C", str(runtime_tree_of(build)), "rev-parse", "HEAD"],
                                capture_output=True, text=True).stdout.strip()
     identity["generator_commit"] = generator or None
@@ -260,6 +270,81 @@ def generate(private, disc, build=BUILD, generated_root=None):
     output.rename(final)
     if old.exists():
         shutil.rmtree(old)
+
+
+def merge_delay_slot_starts(elf_path, functions_text):
+    """The function map without the entry_* blocks that start on a delay slot.
+
+    Data that happens to equal such an address made the analysis start a block
+    there, so the block before it ended on a branch without its delay slot.
+    That block takes over the range. A real function can follow a branch (the
+    slot is then its first instruction) and stays.
+    Returns (text, names of the merged blocks).
+    """
+    word = elf_word_reader(elf_path)
+    header, *rows = functions_text.splitlines()
+    parsed = []
+    for line in rows:
+        fields = line.rsplit(",", 3)
+        parsed.append([fields[0], int(fields[1], 16), int(fields[2], 16)] if len(fields) == 4 else [line, None, None])
+    dropped = {}
+    for name, start, end in parsed:
+        previous = word(start - 4) if start is not None and name.startswith("entry_") else None
+        if previous is not None and is_branch(previous):
+            dropped[start] = (name, end)
+    if not dropped:
+        return functions_text, []
+    lines = [header]
+    for line, (name, start, end) in zip(rows, parsed):
+        if start in dropped:
+            continue
+        merged = end
+        while merged in dropped:
+            merged = dropped[merged][1]
+        lines.append(line if merged == end else f"{name},0x{start:08X},0x{merged:08X},{merged - start}")
+    return "\n".join(lines) + "\n", [name for name, _ in dropped.values()]
+
+
+def check_generated(output, elf_path):
+    """Control flow the generated code gets wrong without saying so: a branch
+    that ends its function without a delay slot, and a direct branch to an
+    address no function is registered for (the guest thread would stop there).
+    """
+    word = elf_word_reader(elf_path)
+    output = Path(output)
+    table = (output / "register_functions.cpp").read_text()
+    registered = {int(a, 16) for a in re.findall(r"// 0x([0-9a-fA-F]+)\s*$", table, re.M)}
+    instruction = re.compile(r"^ +// 0x([0-9a-f]+): 0x([0-9a-f]+)", re.M)
+    leaves = re.compile(r"ctx->pc = 0x([0-9A-Fa-f]+)u;\s*(?:if \(runtime->eeCheckpointDue\(\)\) \{\s*return;\s*\}\s*)?return;")
+    problems = []
+    for path in sorted(output.glob("*_0x*.cpp")):
+        text = path.read_text()
+        code = instruction.findall(text)
+        last = int(code[-1][0], 16) if code else None
+        if code and is_branch(int(code[-1][1], 16)) and word(last + 4):  # a NOP slot is not written out
+            problems.append(f"{path.name}: the branch at 0x{code[-1][0]} has no delay slot")
+        for target in {int(t, 16) for t in leaves.findall(text)} - registered:
+            problems.append(f"{path.name}: branches to 0x{target:x}, which is not registered")
+    return problems
+
+
+def elf_word_reader(elf_path):
+    """A function that returns the program's word at an address, or None."""
+    elf = Path(elf_path).read_bytes()
+    phoff, = struct.unpack_from("<I", elf, 0x1C)
+    phentsize, phnum = struct.unpack_from("<HH", elf, 0x2A)
+    loads = []
+    for i in range(phnum):
+        p_type, p_offset, p_vaddr, _, p_filesz, *_ = struct.unpack_from("<8I", elf, phoff + i * phentsize)
+        if p_type == 1:
+            loads.append((p_vaddr, p_offset, p_filesz))
+
+    def word(address):
+        for va, offset, size in loads:
+            if va <= address and address + 4 <= va + size:
+                return struct.unpack_from("<I", elf, offset + address - va)[0]
+        return None
+    return word
 
 
 def direct_call_targets(elf_path, functions_csv):
@@ -526,7 +611,7 @@ def status(private, build, generated_root):
             continue
         data = json.loads(p.read_text())
         generated = (generated_root / disc / "identity.json").exists()
-        vu1 = any((generated_root / f"{disc}-vu1").glob("vu1_*.cpp"))
+        vu1 = any((generated_root / "vu1").glob("vu1*.cpp"))  # one set, shared by every disc
         binary = build / "ga2/bin" / f"ga2_{disc.replace('-', '_')}"
         print(f"{disc}: {data['boot']['path']} imported; generated={generated}; vu1={vu1}; binary={binary.exists()}")
 

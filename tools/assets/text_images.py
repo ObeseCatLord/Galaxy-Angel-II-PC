@@ -381,14 +381,15 @@ def main(argv=None):
         info['arr'] = np.frombuffer(info['px'], np.uint32).reshape(info['h'], info['w'])
     match_dumps(pics, load_dumps(priv), log)
 
-    # Clean the generated parts of the output folder (keep curation.csv).
-    for p in list(out.iterdir()) if out.exists() else []:
-        if p.name in ('curation.csv',) or p == cur_path:
-            continue
-        if p.is_dir():
-            shutil.rmtree(p)
-        else:
-            p.unlink()
+    if not pics:
+        raise SystemExit(f'none of the pictures was found on a disc image under {priv}; nothing written')
+
+    # Clean what an earlier run wrote (its folders, index and README); anything else in the folder stays.
+    for name in ['shared', *GAME_ORDER]:
+        if (out / name).is_dir():
+            shutil.rmtree(out / name)
+    for name in ('index.csv', 'README.md'):
+        (out / name).unlink(missing_ok=True)
     out.mkdir(parents=True, exist_ok=True)
 
     rows, taken, folders = [], set(), {}
