@@ -1,0 +1,73 @@
+From 641c815393a00592f37ca20f3f236395904e5951 Mon Sep 17 00:00:00 2001
+From: ObeseCatLord <6099645+ObeseCatLord@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 06:26:55 -0600
+Subject: [PATCH] Sound DMA may cover bytes nobody wrote
+
+A sound driver rounds a file up to whole blocks. The transfer was refused when the padding after the file had never been written, and Eigou disc 1 then waited forever on an empty memory card.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ ps2xIOP/src/emulator/core/iop_memory.cpp |  8 +++++---
+ ps2xIOP/tests/iop_spu31_boundaries.inc   | 20 +++++++++++++++++++-
+ 2 files changed, 24 insertions(+), 4 deletions(-)
+
+diff --git a/ps2xIOP/src/emulator/core/iop_memory.cpp b/ps2xIOP/src/emulator/core/iop_memory.cpp
+index fea1ee6..abb797f 100644
+--- a/ps2xIOP/src/emulator/core/iop_memory.cpp
++++ b/ps2xIOP/src/emulator/core/iop_memory.cpp
+@@ -415,9 +415,11 @@ namespace ps2x::iop::detail
+             const uint32_t bcr = m_hardware[address - 4u];
+             const uint64_t words32 = uint64_t(bcr & 0xffffu) * (bcr >> 16u);
+             const uint32_t madr = physicalAddress(m_hardware[address - 8u]);
+-            if (!words32 || words32 > RamSize / 4u || (madr & 3u) ||
+-                !ownsRamRange(madr, size_t(words32 * 4u)))
+-                refuse("SPU DMA range is not owned aligned IOP RAM (madr=" + std::to_string(madr) +
++            // Like the hardware's, the transfer may cover bytes nobody wrote: a
++            // sound driver rounds a file up to whole blocks (Eigou disc 1's
++            // title music, on an empty memory card).
++            if (!words32 || (madr & 3u) || madr > RamSize || words32 > (RamSize - madr) / 4u)
++                refuse("SPU DMA range is not aligned IOP RAM (madr=" + std::to_string(madr) +
+                        " words=" + std::to_string(words32) + ")");
+             std::vector<uint16_t> words(size_t(words32 * 2u));
+             const bool toSpu = (value & 1u) != 0u;
+diff --git a/ps2xIOP/tests/iop_spu31_boundaries.inc b/ps2xIOP/tests/iop_spu31_boundaries.inc
+index 5acda0f..da0307c 100644
+--- a/ps2xIOP/tests/iop_spu31_boundaries.inc
++++ b/ps2xIOP/tests/iop_spu31_boundaries.inc
+@@ -218,7 +218,7 @@ void ga2_spu31_boundary_checks() {
+     if (failure == 0u) s.write8(base + 0x1a0u, 1u);                 // byte write
+     if (failure == 1u) require(s.read8(base + 0x1acu) == 0u, "refused byte read returns zero");
+     if (failure == 2u) s.write16(base + 1u, 1u);                    // unaligned halfword
+-    if (failure == 3u) dma(s, 0u, 0x11000u, 4u);                    // unowned source
++    if (failure == 3u) dma(s, 0u, 0x1ffff8u, 4u);                   // past the end of RAM
+     if (failure == 4u) { s.write32(0x1f8010c0u, 0x11000u); s.write32(0x1f8010c4u, 0x00010004u); s.write32(chcr, 0x01000601u); } // sync mode 3
+     if (failure == 5u) { dma(s, 0u, 0x11001u, 4u); }                // unaligned MADR
+     if (failure == 6u) {                                            // second transfer on a busy core
+@@ -246,6 +246,24 @@ void ga2_spu31_boundary_checks() {
+     s.servicePendingDmaInterrupts();
+     require(!s.resetRequired && s.pendingDmaInterrupts.empty(), "valid DMA settled after a refused one");
+   }
++  // A sound driver rounds a file up to whole blocks: the transfer covers bytes
++  // after it that nobody wrote, and still completes with its interrupt.
++  {
++    iop_test::Host h;
++    State s(h);
++    std::array<uint32_t, 4> file{0x11111111u, 0x22222222u, 0x33333333u, 0x44444444u};
++    std::array<uint32_t, 4> read{};
++    require(s.writeRam(0x11000u, file.data(), sizeof(file)) && !s.memory.ownsRamRange(0x11010u, 16u), "file without its padding");
++    tsa(s, 0u, 0x7000u);
++    dma(s, 0u, 0x11000u, 8u);
++    require(h.logs.empty() && s.pendingDmaInterrupts.size() == 1u, "a transfer with an unwritten tail was refused");
++    s.advanceIopTime(4096u);
++    s.servicePendingDmaInterrupts();
++    require(!s.resetRequired && s.pendingDmaInterrupts.empty(), "the padded transfer settled");
++    tsa(s, 0u, 0x7000u);
++    dma(s, 0u, 0x12000u, 4u, false);
++    require(s.readRam(0x12000u, read.data(), sizeof(read)) && read == file, "the padded transfer's data arrived");
++  }
+   // Completion of an AutoDMA block and of an ordinary transfer on one core are
+   // one IRQ line: they coalesce and the ordinary transfer is still settled.
+   {
+-- 
+2.56.0
+

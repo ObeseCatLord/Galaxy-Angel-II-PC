@@ -1,11 +1,13 @@
 # Changelog
 
-## 0.14.1
+## 0.14.2
 
 A full review of the port's code, with these problems fixed.
 
 Games:
 
+- *Eigou Kaiki no Toki* disc 1 starts on an empty memory card. It stopped on a
+  black screen before its title menu when no save was there.
 - A rare fault in how the port resumed an interrupted game function could
   corrupt the game's state. It is fixed, along with five places per disc
   where one instruction was skipped at the end of a code block.
