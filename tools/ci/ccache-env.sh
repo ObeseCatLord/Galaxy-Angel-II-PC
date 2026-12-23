@@ -11,6 +11,8 @@ export CCACHE_NOHASHDIR=1
 # time out of the .pch and these checks are relaxed (its documented setup for precompiled headers).
 export CCACHE_SLOPPINESS=pch_defines,time_macros,include_file_mtime,include_file_ctime
 export CXXFLAGS="${CXXFLAGS:-} -Xclang -fno-pch-timestamp"
-export CMAKE_C_COMPILER_LAUNCHER=ccache CMAKE_CXX_COMPILER_LAUNCHER=ccache
+# (The launcher keeps precompiled headers themselves out of the cache.)
+export CMAKE_C_COMPILER_LAUNCHER="$GITHUB_WORKSPACE/tools/ci/ccache-launcher.sh"
+export CMAKE_CXX_COMPILER_LAUNCHER="$CMAKE_C_COMPILER_LAUNCHER"
 mkdir -p "$CCACHE_DIR"
 ccache -z > /dev/null
