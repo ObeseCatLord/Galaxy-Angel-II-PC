@@ -29,7 +29,7 @@ Picture:
 - Menu and battle pictures keep their place in widescreen when the game
   reuses their memory.
 - **Detailed fleet view** shows the ships at their original size relative to
-  the map. Zoom in to see them up close.
+  the map, so small ships can sit under their portraits.
 
 VR:
 
